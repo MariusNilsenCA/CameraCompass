@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: CameraCompass
+## Notes: A compass bar and a minimap cone that follow your camera, not your character. Made for controllers.
+## Author: MariusNilsenCA
+## Version: 1.0.0
+## SavedVariables: CameraCompassDB
+
+CameraCompass.lua
