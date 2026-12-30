@@ -186,7 +186,7 @@ local ICONS = {
 	turnin  = { atlas = "QuestTurnin", file = "Interface\\GossipFrame\\ActiveQuestIcon" },
 	other   = { atlas = "QuestNormal", file = "Interface\\GossipFrame\\AvailableQuestIcon" },
 	-- (the minimap's own pictures: no mouse-cursor tip in the corner)
-	monster = { atlas = "Battlemaster", file = "Interface\\Minimap\\Tracking\\BattleMaster" },   -- kill: crossed swords
+	monster = { file = "Interface\\Cursor\\Attack" },   -- kill: the game's attack sword
 	item    = { atlas = "Banker", file = "Interface\\Minimap\\Tracking\\Banker" },   -- loot / drop: the minimap's bag (no cursor tip)
 	object  = { atlas = "questlog-icon-setting", file = "Interface\\Minimap\\Tracking\\Repair" },   -- use / click something: gear
 }

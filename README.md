@@ -3,7 +3,7 @@
 A compass for WoW Forever that follows your **camera**, not your character. Made for playing with a controller.
 
 - **Compass bar:** N, NE, E, SE, S, SW, W and NW move past as you turn the camera. The degrees show in the middle and turn red within 5° of north. The bar is dark in the middle and fades out to nothing at both ends.
-- **Quest icons:** the nearest quests of your zone show on the bar at their direction, so you can find the quest area. The icons are the game's own: crossed swords for kills, a bag for loot, a gear for use or click, a ! for other objectives and a ? when you can hand it in. Further away is smaller and fainter. No quest icons inside instances (the game gives no position there).
+- **Quest icons:** the nearest quests of your zone show on the bar at their direction, so you can find the quest area. The icons are the game's own: a sword for kills, a bag for loot, a gear for use or click, a ! for other objectives and a ? when you can hand it in. Further away is smaller and fainter. No quest icons inside instances (the game gives no position there).
 - **Party members:** your party or raid members in your zone show on the bar with the minimap's dot in their class colour, smaller and fainter further away. In the middle: their first and last name and how far. Open world only (the game gives no position in instances).
 - **Minimap cone:** a cone from your arrow shows where the camera looks. It works on round and square minimaps, and with "Rotate Minimap".
 - **Settings window:** open it with `/compass`, the compass button on the minimap, or Options › AddOns › CameraCompass. It works with the controller: the D-pad picks and changes a setting, A presses, B closes.
