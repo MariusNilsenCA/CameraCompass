@@ -2,20 +2,23 @@
 
 A compass for WoW Forever that follows your **camera**, not your character. Made for playing with a controller.
 
-- **Compass bar:** N, NE, E, SE, S, SW, W and NW move past as you turn the camera. The degrees show in the middle and turn red within 5° of north.
+- **Compass bar:** N, NE, E, SE, S, SW, W and NW move past as you turn the camera. The degrees show in the middle and turn red within 5° of north. The bar is dark in the middle and fades out to nothing at both ends.
+- **Quest icons:** the nearest quests of your zone show on the bar at their direction, so you can find the quest area. The icons are the game's own: a sword for kills, a bag for loot, a gear for use or click, a ! for other objectives and a ? when you can hand it in. Further away is smaller and fainter. No quest icons inside instances (the game gives no position there).
 - **Minimap cone:** a cone from your arrow shows where the camera looks. It works on round and square minimaps, and with "Rotate Minimap".
 - **Settings window:** open it with `/compass`, the compass button on the minimap, or Options › AddOns › CameraCompass. It works with the controller: the D-pad picks and changes a setting, A presses, B closes.
   - Bar: on/off, length, thickness, move, lock
   - Cone: on/off, border lines, border thickness, fill, width, length, colour, minimap shape
+  - Quest icons: on/off, how many (1 to 10, nearest first)
   - Minimap button: on/off (drag it along the minimap edge)
 
 ## How it knows the camera direction
 
 The game does not tell addons where the camera looks. CameraCompass works it out:
 
-- While you walk with the left stick, your character walks in the stick's direction as seen from the camera, so the camera direction is exact.
-- Standing still, it adds up how far the right stick turns the camera. This can drift a little, and the next walk corrects it.
-- With mouse and keyboard, the compass follows your character (exact while you hold the right mouse button).
+- While you run forward with the left stick, your character runs in the stick's direction as seen from the camera, so the compass corrects itself (gently, once the stick is held still).
+- Otherwise it adds up how far the right stick turns the camera. Walking, backing up and turning on the spot do not move it.
+- In auto-walk the camera swings in behind your character at the game's camera speed (cameraYawSmoothSpeed); with tank controls it turns with your character at once.
+- With mouse and keyboard, mouse look turns it with your character.
 
 ## Commands
 
@@ -23,5 +26,6 @@ The game does not tell addons where the camera looks. CameraCompass works it out
 - `/compass reset`: put the bar back at the bottom of the screen
 - `/compass hide`, `/compass show`: the bar
 - `/compass info`, `/compass cpu`: details and a CPU measurement
+- `/compass log`: record what the compass does, to report a drift (saved by `/reload`)
 
 It reads only and changes no Blizzard frame or setting, so it causes no taint.

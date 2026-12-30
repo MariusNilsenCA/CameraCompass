@@ -2,12 +2,13 @@
 -- and a cone on the minimap that shows where the camera looks.
 --
 -- The game tells addons only which way the character faces. The camera's direction is worked out:
---   * While you walk with the left stick, the character walks in the stick's direction, seen from the
---     camera. So: camera = character facing - stick angle.
---   * Standing still, the right stick turns the camera at a measured speed, and the turn is added up
---     (it can drift a little; the next walk corrects it).
---   * Mouse look, keyboard walking, or "turn with camera" always: the camera looks where the
---     character faces.
+--   * Running forward with the left stick, the character runs in the stick's direction, seen from the
+--     camera. So: camera = character facing - stick angle (used gently, once stick and character are
+--     still).
+--   * Otherwise the right stick turns the camera at a measured speed, and the turn is added up.
+--   * Auto-walk: the camera swings in behind the character at cameraYawSmoothSpeed; tank controls:
+--     it turns with the character at once. Mouse look: the camera looks where the character faces.
+-- Quest icons: the nearest quests of the zone, at their direction on the bar.
 -- Settings: /compass, the minimap button, or Options > AddOns > CameraCompass (a button there).
 -- Reads only: no Blizzard frame or setting is changed.
 
@@ -31,10 +32,17 @@ bar:SetMovable(true)
 bar:EnableMouse(true)
 bar:RegisterForDrag("LeftButton")
 bar:SetClipsChildren(true)
-if bar.SetBackdrop then
-	bar:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
-	bar:SetBackdropColor(0, 0, 0, 0.45)
-	bar:SetBackdropBorderColor(0, 0, 0, 0.9)
+-- the background: dark in the middle, fading out to nothing at both ends
+local bgHalves = {}
+for _, side in ipairs({ "LEFT", "RIGHT" }) do
+	local t = bar:CreateTexture(nil, "BACKGROUND")
+	t:SetColorTexture(1, 1, 1, 1)
+	t:SetPoint("TOP" .. side)
+	t:SetPoint("BOTTOM" .. side)
+	t:SetWidth(WIDTH / 2)
+	local dark, clear = CreateColor(0, 0, 0, 0.6), CreateColor(0, 0, 0, 0)
+	if side == "LEFT" then t:SetGradient("HORIZONTAL", clear, dark) else t:SetGradient("HORIZONTAL", dark, clear) end
+	bgHalves[#bgHalves + 1] = t
 end
 
 local POINTS = { [0] = "N", [45] = "NE", [90] = "E", [135] = "SE", [180] = "S", [225] = "SW", [270] = "W", [315] = "NW" }
@@ -42,6 +50,7 @@ local POINTS = { [0] = "N", [45] = "NE", [90] = "E", [135] = "SE", [180] = "S", 
 -- only the strip moves. The bar cuts off what is outside it, and dark ends fade the edges.
 local strip = CreateFrame("Frame", nil, bar)
 strip:SetSize(360 * 3 * PX, HEIGHT)
+local stripMarks = {}   -- [step] = { tick, letter }: step k sits at k * 5 degrees from the strip's left edge
 for turn = -1, 1 do
 	for deg = 0, 355, 5 do
 		local x = (turn * 360 + deg + 360) * PX   -- (from the strip's left edge)
@@ -49,11 +58,14 @@ for turn = -1, 1 do
 		tex:SetColorTexture(1, 1, 1, 0.6)
 		tex:SetSize(1, deg % 15 == 0 and 7 or 4)
 		tex:SetPoint("BOTTOM", strip, "BOTTOMLEFT", x, 1)
+		local step = (turn * 360 + deg + 360) / 5
+		stripMarks[step] = { tex }
 		if POINTS[deg] then   -- (letters only: no degree numbers on the bar)
 			local text = strip:CreateFontString(nil, "OVERLAY", "GameFontNormal")
 			text:SetText(POINTS[deg])
 			if deg == 0 then text:SetTextColor(1, 0.3, 0.3) else text:SetTextColor(1, 0.82, 0) end
 			text:SetPoint("CENTER", strip, "LEFT", x, 1)
+			stripMarks[step][2] = text
 		end
 	end
 end
@@ -61,19 +73,8 @@ end
 -- (the fades and the centre line on a frame above the strip)
 local top = CreateFrame("Frame", nil, bar)
 top:SetAllPoints()
-top:SetFrameLevel(strip:GetFrameLevel() + 2)
-local FADE = WIDTH * 0.2
-local fades = {}
-for _, side in ipairs({ "LEFT", "RIGHT" }) do
-	local f = top:CreateTexture(nil, "OVERLAY", nil, 1)
-	f:SetColorTexture(1, 1, 1, 1)
-	f:SetPoint("TOP" .. side)
-	f:SetPoint("BOTTOM" .. side)
-	f:SetWidth(FADE)
-	fades[#fades + 1] = f
-	local dark, clear = CreateColor(0, 0, 0, 0.9), CreateColor(0, 0, 0, 0)
-	if side == "LEFT" then f:SetGradient("HORIZONTAL", dark, clear) else f:SetGradient("HORIZONTAL", clear, dark) end
-end
+top:SetFrameLevel(strip:GetFrameLevel() + 20)   -- (above the quest icons)
+local fades = {}   -- (no dark ends any more: the marks themselves fade out)
 
 -- the middle: the degrees in a gold-edged box, in the bar itself
 local center = CreateFrame("Frame", nil, top, "BackdropTemplate")
@@ -109,12 +110,29 @@ local function Restore()
 end
 
 local lastDrawn, lastShown
+-- 1 in the middle 55% of the bar, then down to 0 at the ends
+local function EdgeFade(r)   -- r: 0 = middle, 1 = end
+	if r <= 0.55 then return 1 end
+	if r >= 1 then return 0 end
+	local t = (1 - r) / 0.45
+	return t * t * (3 - 2 * t)
+end
 local function Draw(heading)   -- heading: 0 = north, 90 = east (compass degrees)
 	if lastDrawn and math.abs(heading - lastDrawn) < 0.05 then return end
 	lastDrawn = heading
 	-- the strip's degree "heading" (middle turn) goes to the bar's centre
 	strip:ClearAllPoints()
 	strip:SetPoint("LEFT", bar, "CENTER", -(heading + 360) * PX, 0)
+	-- the marks fade out toward the ends (only the ones in view are set)
+	local c, half = heading + 360, bar:GetWidth() / 2 / PX
+	for k = math.floor((c - half) / 5), math.ceil((c + half) / 5) do
+		local m = stripMarks[k]
+		if m then
+			local a = EdgeFade(math.abs(k * 5 - c) / half)
+			m[1]:SetAlpha(a)
+			if m[2] then m[2]:SetAlpha(a) end
+		end
+	end
 	local whole = math.floor(heading + 0.5) % 360
 	if whole ~= lastShown then
 		lastShown = whole
@@ -122,6 +140,164 @@ local function Draw(heading)   -- heading: 0 = north, 90 = east (compass degrees
 		-- red within 5 degrees of north, like the N
 		if whole <= 5 or whole >= 355 then readout:SetTextColor(1, 0.3, 0.3)
 		else readout:SetTextColor(1, 0.82, 0) end
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Quest icons: the nearest quests of this zone, at their direction on the bar
+--------------------------------------------------------------------------------
+
+-- the game's own pictures (a picture that is not there falls back to the quest !)
+local ICONS = {
+	turnin  = { atlas = "QuestTurnin", file = "Interface\\GossipFrame\\ActiveQuestIcon" },
+	other   = { atlas = "QuestNormal", file = "Interface\\GossipFrame\\AvailableQuestIcon" },
+	monster = { file = "Interface\\Cursor\\Attack" },    -- kill: sword
+	item    = { file = "Interface\\Cursor\\LootAll" },   -- loot / drop: bag
+	object  = { file = "Interface\\Cursor\\Interact" },  -- use / click something: gear
+}
+local NEAR, FAR = 50, 1500          -- yards: full size and strength at NEAR, smallest and faintest at FAR
+local BIG, SMALL = 22, 10           -- icon size in pixels
+local MAX_ICONS = 3                 -- icons per quest (one per kind of objective left)
+
+local markLayer = CreateFrame("Frame", nil, bar)   -- above the strip, under the fades
+markLayer:SetAllPoints()
+markLayer:SetFrameLevel(strip:GetFrameLevel() + 1)
+
+local marks = {}      -- frames, reused
+local targets = {}    -- { deg, dist, kinds = { ... } }, nearest first
+
+local function SetIcon(tex, kind)
+	local icon = ICONS[kind] or ICONS.other
+	if icon.atlas and C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(icon.atlas) then
+		tex:SetAtlas(icon.atlas)
+		return
+	end
+	tex:SetTexCoord(0, 1, 0, 1)
+	if tex:SetTexture(icon.file) == false then
+		if C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo("QuestNormal") then tex:SetAtlas("QuestNormal")
+		else tex:SetTexture(ICONS.other.file) end
+	end
+end
+
+local function Mark(i)
+	local m = marks[i]
+	if m then return m end
+	m = CreateFrame("Frame", nil, markLayer)
+	m:SetSize(BIG, BIG)
+	m.tex = {}
+	for j = 1, MAX_ICONS do
+		local t = m:CreateTexture(nil, "ARTWORK")
+		m.tex[j] = t
+	end
+	marks[i] = m
+	return m
+end
+
+local function XY(v)
+	if type(v) ~= "table" then return end
+	if v.GetXY then return v:GetXY() end
+	return v.x, v.y
+end
+local vec
+local function WorldPos(mapID, x, y)   -- yards: first north, then west
+	if not (C_Map.GetWorldPosFromMapPos and CreateVector2D) then return end
+	vec = vec or CreateVector2D(0, 0)
+	vec:SetXY(x, y)
+	local ok, _, pos = pcall(C_Map.GetWorldPosFromMapPos, mapID, vec)
+	if not ok or not pos then return end
+	local n, w = XY(pos)
+	if not n or Secret(n) or Secret(w) then return end
+	return n, w
+end
+
+-- the quest's icons: a ? when it is ready to hand in, else one per kind of objective left
+local function Kinds(questID)
+	if C_QuestLog.IsComplete and C_QuestLog.IsComplete(questID) then return { "turnin" } end
+	local kinds, seen = {}, {}
+	local ok, objs = pcall(C_QuestLog.GetQuestObjectives, questID)
+	if ok and type(objs) == "table" then
+		for _, o in ipairs(objs) do
+			if not o.finished then
+				local k = ICONS[o.type] and o.type ~= "turnin" and o.type or "other"
+				if not seen[k] and #kinds < MAX_ICONS then seen[k] = true kinds[#kinds + 1] = k end
+			end
+		end
+	end
+	if #kinds == 0 then kinds[1] = "other" end
+	return kinds
+end
+
+local function ScanQuests(count)
+	wipe(targets)
+	if not (C_Map and C_Map.GetBestMapForUnit and C_QuestLog and C_QuestLog.GetQuestsOnMap) then return end
+	local mapID = C_Map.GetBestMapForUnit("player")
+	if not mapID or Secret(mapID) then return end
+	local ok, pos = pcall(C_Map.GetPlayerMapPosition, mapID, "player")
+	if not ok or not pos or Secret(pos) then return end   -- (no position: in an instance)
+	local px, py = XY(pos)
+	if not px or Secret(px) or Secret(py) then return end
+	local pn, pw = WorldPos(mapID, px, py)
+	if not pn then return end
+	local ok2, list = pcall(C_QuestLog.GetQuestsOnMap, mapID)   -- (this zone's map only)
+	if not ok2 or type(list) ~= "table" then return end
+	for _, q in ipairs(list) do
+		if q.questID and q.x and q.y and not Secret(q.x) then
+			local qn, qw = WorldPos(mapID, q.x, q.y)
+			if qn then
+				local dn, de = qn - pn, -(qw - pw)   -- north, east
+				targets[#targets + 1] = {
+					deg = math.deg(math.atan2(de, dn)) % 360,   -- compass degrees (90 = east)
+					dist = math.sqrt(dn * dn + de * de),
+					questID = q.questID,
+				}
+			end
+		end
+	end
+	table.sort(targets, function(a, b) return a.dist < b.dist end)
+	for i = #targets, count + 1, -1 do targets[i] = nil end
+	for _, t in ipairs(targets) do t.kinds = Kinds(t.questID) end
+end
+
+local function LayoutMarks()   -- sizes and pictures (after each scan)
+	for i, t in ipairs(targets) do
+		local m = Mark(i)
+		-- further away: smaller and fainter
+		local f = math.max(0, math.min(1, (t.dist - NEAR) / (FAR - NEAR)))
+		local size = BIG - (BIG - SMALL) * f
+		t.alpha = 1 - 0.7 * f
+		local n = #t.kinds
+		m:SetSize(size * n, size)
+		for j = 1, MAX_ICONS do
+			local tex = m.tex[j]
+			if j <= n then
+				SetIcon(tex, t.kinds[j])
+				tex:SetSize(size, size)
+				tex:ClearAllPoints()
+				tex:SetPoint("LEFT", m, "LEFT", (j - 1) * size, 0)
+				tex:Show()
+			else
+				tex:Hide()
+			end
+		end
+		-- the nearest is drawn on top
+		m:SetFrameLevel(markLayer:GetFrameLevel() + #targets - i + 1)
+	end
+	for i = #targets + 1, #marks do marks[i]:Hide() end
+end
+
+local function DrawMarks(heading)   -- each frame: the icons to their place on the bar
+	local half = bar:GetWidth() / 2
+	for i, t in ipairs(targets) do
+		local m = marks[i]
+		local off = ((t.deg - heading + 540) % 360 - 180) * PX
+		if math.abs(off) > half then
+			m:Hide()
+		else
+			m:ClearAllPoints()
+			m:SetPoint("CENTER", bar, "CENTER", off, 0)
+			m:SetAlpha(t.alpha * EdgeFade(math.abs(off) / half))
+			m:Show()
+		end
 	end
 end
 
@@ -157,13 +333,20 @@ end
 
 -- (game settings read once every 2 seconds)
 local faceMax, turnWithCam, cvarT = math.rad(110), false, 0
+local yawSmooth = math.rad(180)   -- radians a second
+local idleRun = 0                 -- seconds moving with the left stick at rest
 local function ReadCVars()
 	local now = GetTime()
 	if now - cvarT < 2 then return end
 	cvarT = now
 	local v = tonumber(GetCVar and GetCVar("GamePadFaceMovementMaxAngle") or "")
-	faceMax = v and math.rad(v) or math.rad(110)
+	-- (0 or unset: the character always turns to where it runs)
+	faceMax = (v and v > 0) and math.rad(v) or math.rad(180)
+	-- (backwards the character backs up at an angle, not facing where it goes: only the front half)
+	faceMax = math.min(faceMax, math.rad(100))
 	turnWithCam = GetCVar and GetCVar("GamePadTurnWithCamera") == "2"
+	local ys = tonumber(GetCVar and GetCVar("cameraYawSmoothSpeed") or "")
+	yawSmooth = math.rad(ys and ys > 0 and ys or 180)
 end
 local function MaxFaceAngle() return faceMax end
 
@@ -173,47 +356,162 @@ local function Facing()
 	return f
 end
 
+-- the right stick past a small dead zone, 0 .. 1 either way (slow turns count too)
+local function StickX(right)
+	local rx = right and right.x or 0
+	local DEAD = 0.005
+	if math.abs(rx) <= DEAD then return 0 end
+	return (rx > 0 and 1 or -1) * (math.abs(rx) - DEAD) / (1 - DEAD)
+end
+local lastFacing, lastStick
+-- (a spell can turn the character to its target without the camera)
+local function Casting()
+	local ok, yes = pcall(function() return (UnitCastingInfo("player") or UnitChannelInfo("player")) and true or false end)
+	return ok and yes
+end
+local driftLog   -- /compass log
+local Heading
+local lastMouse   -- when the mouse last moved
+local padMode = false   -- the controller was used last (then mouse look, which it reports all the time, is not used)
+local steadyFor = 0
+
 local Step
 Step = function(dt)
 	local facing = Facing()
 	if not facing then return end
 	ReadCVars()
 	local left, right = Sticks()
+	local rawLeft = left and left.len or -1
 	-- (the speed is a secret value in combat: then the left stick decides)
-	local speed = GetUnitSpeed("player")
+	local speed, runSpeed, flySpeed, swimSpeed = GetUnitSpeed("player")
 	local moving
 	if speed == nil or Secret(speed) then moving = left and (left.len or 0) > 0.2 or false
 	else moving = speed > 0 end
 	local known
 	-- the controller counts only while its sticks are used (a plugged-in pad reports sticks at rest)
 	local now = GetTime()
-	if (left and (left.len or 0) > 0.15) or (right and math.abs(right.x or 0) > 0.005) then lastPad = now end
+	-- (a slight push counts too: a slow backpedal is a push of only a little)
+	local sticksUsed = (left and (left.len or 0) > 0.06) or (right and math.abs(right.x or 0) > 0.005)
+	if sticksUsed then lastPad, padMode = now, true end
+	-- the controller stays the input until the keyboard moves the character or the mouse moves
+	if moving and not sticksUsed then padMode = false end
+	if GetCursorDelta then
+		local dx, dy = GetCursorDelta()
+		if dx and not Secret(dx) and not Secret(dy) and (dx ~= 0 or dy ~= 0) and not sticksUsed then
+			padMode = false
+			lastMouse = now
+		end
+	end
 	local pad = lastPad and now - lastPad < 2
 	if not pad then left, right = nil, nil end
 
-	if left and moving and (left.len or 0) > 0.5 then
+	local stickKnown, straight = false, false
+	-- (auto-run, or keys, with the controller in use: the left stick rests, the character runs
+	-- the camera's way, as with the stick pushed straight ahead)
+	-- (auto-run: moving with the stick at rest for a moment, not the last steps after letting go)
+	-- (truly at rest: a slight push walks, and walking is not auto-walk)
+	-- (and at full forward speed: backing up, which Steam Input does as a key, is slower)
+	local fullSpeed = false
+	if speed and not Secret(speed) and runSpeed and not Secret(runSpeed) then
+		local ref = runSpeed
+		if IsFlying and IsFlying() and flySpeed and not Secret(flySpeed) then ref = flySpeed
+		elseif IsSwimming and IsSwimming() and swimSpeed and not Secret(swimSpeed) then ref = swimSpeed end
+		fullSpeed = ref > 0 and speed >= ref * 0.9
+	end
+	if left and moving and fullSpeed and (left.len or 0) < 0.06 then idleRun = idleRun + dt else idleRun = 0 end
+	local autoRun = idleRun >= 0.4
+	local follow = false   -- moving by keys or auto-run: the camera swings in behind the character, slowly
+	-- tank controls (AutoWalkCamera turns them on in auto-walk): left and right on the stick turn
+	-- the character, and the camera turns with it at once
+	local tank = false
+	if moving and left and math.abs(left.x or 0) > 0.2 and math.abs(left.y or 0) < 0.25 then
+		local t = tonumber(GetCVar and GetCVar("GamePadTankTurnSpeed") or "") or 0
+		tank = t > 0
+	end
+	if tank then
+		-- (nothing more: the turn is added below)
+	elseif left and moving and (left.len or 0) > 0.5 then
 		-- walking with the stick: the character faces the stick's direction (unless it backs up)
 		local stick = math.atan2(-left.x, left.y)   -- 0 = forward, + = left (counter-clockwise)
 		-- the game runs straight ahead when the stick is near forward (a slightly crooked push still
 		-- runs straight): near forward counts as forward
-		if math.abs(stick) < math.rad(20) then stick = 0 end
+		-- (no rounding to straight ahead: a slight turn of the stick turns the character that much)
 		if math.abs(stick) < MaxFaceAngle() - math.rad(10) then
 			known = Wrap(facing - stick)
+			stickKnown, straight = true, math.abs(stick) < math.rad(30)
+			-- the character does not turn at once: just after the stick moves, its facing is not yet
+			-- camera + stick, and is not used (while the camera turns, it is pulled toward only a little)
+			local stickMoved = lastStick and dt > 0 and math.abs(Wrap(stick - lastStick)) / dt or 0
+			-- (and, with the camera still, the character has stopped turning: after left-then-right it
+			-- turns on for a moment, also when the stick passes straight ahead)
+			local turning = lastFacing and dt > 0 and math.abs(Wrap(facing - lastFacing)) / dt or 0
+			local charStill = StickX(right) ~= 0 or turning < math.rad(3)
+			if stickMoved < math.rad(40) and charStill then
+				steadyFor = steadyFor + dt
+			else
+				steadyFor = 0
+			end
+			lastStick = stick
+			if steadyFor < 0.5 then known = nil end
+			-- (only straight ahead is the facing exactly the camera's; at an angle the game does not turn
+			-- the character fully to the stick, so there only its turning is used)
+			if not straight then known = nil end
 		end
-	elseif not left and IsMouselooking and IsMouselooking() then
+	elseif autoRun then
+		follow = true
+	elseif not left and lastMouse and now - lastMouse < 1 and IsMouselooking and IsMouselooking() then
+		-- (only while the mouse really moves: the game reports mouse look all the time with a
+		-- controller, also after auto-walk with keys)
 		known = facing   -- mouse look (with a controller the game reports mouse look all the time: not used)
 	elseif moving and not left then
-		known = facing   -- keyboard
+		follow = fullSpeed   -- keyboard (not backing up or walking)
 	elseif turnWithCam then
 		known = facing
 	end
 
-	-- the right stick past a small dead zone, 0 .. 1 either way (slow turns count too)
-	local rx = right and right.x or 0
-	local DEAD = 0.005
-	if math.abs(rx) <= DEAD then rx = 0
-	else rx = (rx > 0 and 1 or -1) * (math.abs(rx) - DEAD) / (1 - DEAD) end
-	if known then
+	if not stickKnown then steadyFor, lastStick = 0, nil end
+	local rx = StickX(right)
+	local mode, err = "idle", nil
+	if known and camYaw then err = math.deg(Wrap(known - camYaw)) end
+	if tank and camYaw then
+		mode = "tank"
+		if lastFacing then camYaw = Wrap(camYaw + Wrap(facing - lastFacing)) end
+		if rx ~= 0 then camYaw = Wrap(camYaw + turnRate * rx * dt) end
+		idleRun = autoRun and idleRun or 0.4   -- (still auto-walk when the stick is let go)
+	elseif follow and camYaw then
+		-- auto-walk (or keys): the game swings the camera in behind the character, at most
+		-- cameraYawSmoothSpeed degrees a second; the right stick can still turn it
+		mode = "follow"
+		err = math.deg(Wrap(facing - camYaw))
+		if rx ~= 0 then camYaw = Wrap(camYaw + turnRate * rx * dt) end
+		local most = yawSmooth * dt
+		camYaw = Wrap(camYaw + math.max(-most, math.min(most, Wrap(facing - camYaw))))
+	elseif follow then
+		camYaw = facing
+	elseif stickKnown and not straight and steadyFor >= 0.2 and camYaw and lastFacing then
+		mode = "angle"
+		-- running at an angle with the stick held still: the character turns as the camera turns
+		-- (only while the right stick turns the camera: without it the camera stays put, and a turn
+		-- of the character is only it catching up with the stick, as after running left, then right)
+		if rx ~= 0 then camYaw = Wrap(camYaw + Wrap(facing - lastFacing)) end
+	elseif known and stickKnown and camYaw then
+		-- the stick tells the direction: the right stick's turn is added, and the stick's direction
+		-- pulls slowly (fast when running straight ahead, where it is exact)
+		-- (turning: the character follows the camera a little late, so its facing pulls only gently;
+		-- not turning: it has caught up, and pulls firmly)
+		mode = "straight"
+		if rx ~= 0 then camYaw = Wrap(camYaw + turnRate * rx * dt) end
+		-- (gently: drift is slow, and a small error left by the character's last turning must not show)
+		local pull = rx ~= 0 and 1.5 or 2.5
+		camYaw = Wrap(camYaw + Wrap(known - camYaw) * math.min(1, dt * pull))
+	elseif known and stickKnown then
+		camYaw = known
+	elseif stickKnown and camYaw then
+		mode = straight and "straightWait" or "angleWait"
+		-- (the character still turns: only the right stick's turn)
+		if rx ~= 0 then camYaw = Wrap(camYaw + turnRate * rx * dt) end
+	elseif known then
+		mode = "keys"
 		-- learn how fast the right stick turns the camera
 		if camYaw and lastT and math.abs(rx) > 0.3 and dt > 0 then
 			local rate = Wrap(known - camYaw) / dt / rx
@@ -221,15 +519,42 @@ Step = function(dt)
 		end
 		camYaw = camYaw and Wrap(camYaw + Wrap(known - camYaw) * math.min(1, dt * 12)) or known
 	elseif camYaw then
+		mode = "still"
 		-- standing still: add up the right stick's turn
+		-- (the camera does not follow the character's turns: only the right stick turns it)
 		if rx ~= 0 then camYaw = Wrap(camYaw + turnRate * rx * dt) end
 	else
 		camYaw = facing
 	end
+	lastFacing = facing
 	lastT = true
+	-- /compass log: what each step did, to find where the direction drifts
+	if driftLog then
+		local n = #driftLog
+		local last = driftLog[n]
+		if not last or last.mode ~= mode or now - (driftLog.t or 0) >= 0.1 then
+			driftLog.t = now
+			if n < 6000 then
+				driftLog[n + 1] = {
+					t = math.floor(now * 100) / 100, mode = mode,
+					face = math.floor((360 - math.deg(facing)) % 360 * 10) / 10,
+					cam = math.floor(Heading() * 10) / 10,
+					stick = lastStick and math.floor(math.deg(lastStick)) or nil,
+					rx = math.floor(rx * 100) / 100,
+					mv = moving and 1 or 0,
+					mouse = lastMouse and math.floor((now - lastMouse) * 10) / 10 or -1,   -- seconds since the mouse moved
+					pm = padMode and 1 or 0,
+					ll = math.floor(rawLeft * 100) / 100,   -- left stick as the game sees it (-1: none)
+					sp = (speed == nil and -2) or (Secret(speed) and -1) or math.floor(speed * 10) / 10,
+					dev = C_GamePad and C_GamePad.GetActiveDeviceID and C_GamePad.GetActiveDeviceID() or -1,
+					err = err and math.floor(err * 10) / 10 or nil,
+				}
+			end
+		end
+	end
 end
 
-local function Heading()
+function Heading()
 	if not camYaw then return 0 end
 	return (360 - math.deg(camYaw)) % 360
 end
@@ -253,7 +578,9 @@ local DEFAULTS = {
 	barLocked = false,   -- locked: the mouse cannot drag it (clicks go through it)
 	mapShape = "auto",   -- auto, round, square
 	showButton = true,   -- the minimap button
-	buttonAngle = 200,   -- where on the minimap's edge (degrees, 0 = right, counter-clockwise)
+	buttonAngle = 200,
+	showQuests = true,   -- quest icons on the bar
+	questCount = 5,      -- the nearest this many quests of the zone   -- where on the minimap's edge (degrees, 0 = right, counter-clockwise)
 }
 local COLORS = {
 	{ "yellow", "Light yellow", 1, 0.95, 0.7 },
@@ -300,7 +627,8 @@ local function ApplySettings()
 		bar:SetSize(w, h)
 		strip:SetHeight(h)
 		center:SetHeight(h)
-		for _, fd in ipairs(fades) do fd:SetWidth(w * 0.2) end
+		for _, t in ipairs(bgHalves) do t:SetWidth(w / 2) end
+		lastDrawn = nil
 	end
 	if mapButton then mapButton:SetShown(Opt("showButton")) PlaceMapButton() end
 	under:SetShown(Opt("showBar"))
@@ -361,7 +689,7 @@ local function Clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 local function MakeOptions()
 	if options then return options end
 	local f = CreateFrame("Frame", "CameraCompassOptions", UIParent, "BackdropTemplate")
-	f:SetSize(340, 480)
+	f:SetSize(340, 532)
 	f:SetPoint("CENTER")
 	f:SetFrameStrata("FULLSCREEN_DIALOG")
 	f:SetToplevel(true)
@@ -446,6 +774,8 @@ local function MakeOptions()
 	Choice("Cone colour", "coneColor", colors)
 	Choice("Minimap shape", "mapShape", { { "auto", "Automatic" }, { "round", "Round" }, { "square", "Square" } })
 	Toggle("Minimap button", "showButton")
+	Toggle("Quest icons", "showQuests")
+	Number("Quests shown (nearest)", "questCount", 1, 10, 1, "%d")
 
 	local reset = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
 	reset:SetSize(120, 22)
@@ -621,6 +951,7 @@ end
 
 local acc = 0
 local shownHeading
+local questT = 1
 local cpu   -- /compass cpu: { ms, frames, seconds } while measuring
 -- (its own frame: it keeps running when the bar is hidden, for the cone)
 local driver = CreateFrame("Frame")
@@ -639,6 +970,14 @@ driver:SetScript("OnUpdate", function(_, elapsed)
 	shownHeading = (shownHeading + diff * math.min(1, elapsed * 20)) % 360
 	Draw(shownHeading)
 	DrawCone(shownHeading)
+	-- quest icons: the zone's quests looked up 4 times a second, moved every frame
+	questT = questT + elapsed
+	if questT >= 0.25 then
+		questT = 0
+		if Opt("showQuests") and bar:IsShown() then ScanQuests(Opt("questCount")) else wipe(targets) end
+		LayoutMarks()
+	end
+	if #targets > 0 then DrawMarks(shownHeading) end
 	if cpu then
 		cpu.ms = cpu.ms + (debugprofilestop() - t0)
 		cpu.frames = cpu.frames + 1
@@ -697,6 +1036,15 @@ SlashCmdList.CAMERACOMPASS = function(msg)
 			print(("|cffffd100CameraCompass|r: %.3f ms per frame (%d frames, %.0f fps), %.2f%% of the frame time."):format(
 				c.ms / c.frames, c.frames, c.frames / c.seconds, c.ms / (c.seconds * 1000) * 100))
 		end)
+	elseif msg == "log" then
+		-- (the log is saved by /reload as it is: no stop needed; typing it again keeps the same log)
+		if driftLog then
+			print(("|cffffd100CameraCompass|r: already logging (%d lines). Type /reload to save it."):format(#driftLog))
+		else
+			driftLog = {}
+			CameraCompassDB.driftLog = driftLog
+			print("|cffffd100CameraCompass|r: logging. Play until it drifts, run straight ahead a moment, then type /reload.")
+		end
 	elseif msg == "hide" then
 		CameraCompassDB.showBar = false ApplySettings()
 	elseif msg == "show" then
