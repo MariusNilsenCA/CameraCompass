@@ -90,6 +90,13 @@ do
 	if font then readout:SetFont(font, size, "OUTLINE") end
 end
 local under = center   -- (kept for the code that shows and hides it)
+-- the number on its own frame, not cut off by the bar, so it can also sit above or below it
+local numFrame = CreateFrame("Frame", nil, UIParent)
+numFrame:SetAllPoints(bar)
+numFrame:SetFrameStrata(bar:GetFrameStrata())
+numFrame:SetFrameLevel(bar:GetFrameLevel() + 30)
+numFrame:EnableMouse(false)
+readout:SetParent(numFrame)
 
 bar:SetScript("OnDragStart", function(self)
 	if CameraCompassDB and CameraCompassDB.barLocked then return end
@@ -155,8 +162,8 @@ local ICONS = {
 	item    = { file = "Interface\\Cursor\\LootAll" },   -- loot / drop: bag
 	object  = { file = "Interface\\Cursor\\Interact" },  -- use / click something: gear
 }
-local NEAR, FAR = 50, 1500          -- yards: full size and strength at NEAR, smallest and faintest at FAR
-local BIG, SMALL = 22, 10           -- icon size in pixels
+local NEAR, FAR = 40, 1000          -- yards: full size and strength at NEAR, smallest and faintest at FAR
+local BIG, SMALL = 22, 11           -- icon size in pixels (far away: half size)
 local MAX_ICONS = 3                 -- icons per quest (one per kind of objective left)
 
 local markLayer = CreateFrame("Frame", nil, bar)   -- above the strip, under the fades
@@ -263,8 +270,8 @@ local function LayoutMarks()   -- sizes and pictures (after each scan)
 		local m = Mark(i)
 		-- further away: smaller and fainter
 		local f = math.max(0, math.min(1, (t.dist - NEAR) / (FAR - NEAR)))
-		local size = BIG - (BIG - SMALL) * f
-		t.alpha = 1 - 0.7 * f
+		local size = BIG - (BIG - SMALL) * math.sqrt(f)   -- (shrinks with the fade)
+		t.alpha = 1 - 0.85 * math.sqrt(f)   -- (fades fast at first, so a little further is already fainter)
 		local n = #t.kinds
 		m:SetSize(size * n, size)
 		for j = 1, MAX_ICONS do
@@ -315,6 +322,19 @@ local turnRate = -math.rad(230)
 local lastT
 local lastPad   -- when a stick was last used
 
+local bumperHeld = false
+-- the right stick does not turn the camera: typing (chat), the game's cursor is on, or a circle menu
+-- is open (only read; in the Gamepad UI menus it still turns the camera)
+local function StickNotCamera()
+	if GetCurrentKeyBoardFocus and GetCurrentKeyBoardFocus() then return true end
+	if IsGamePadFreelookEnabled and IsGamePadFreelookEnabled() == false then return true end
+	-- a circle menu: the game's (Start) or Controller Companion's: the right stick picks in it
+	for _, name in ipairs({ "GamepadRadial", "ControllerCompanionWheel" }) do
+		local w = _G[name]
+		if type(w) == "table" and w.IsShown and w:IsShown() then return true end
+	end
+	return false
+end
 local function Sticks()
 	if not (C_GamePad and C_GamePad.GetActiveDeviceID and C_GamePad.GetDeviceMappedState) then return end
 	local id = C_GamePad.GetActiveDeviceID()
@@ -322,6 +342,14 @@ local function Sticks()
 	local ok, state = pcall(C_GamePad.GetDeviceMappedState, id)
 	if not ok or type(state) ~= "table" or type(state.sticks) ~= "table" then return end
 	local l, r = state.sticks[1], state.sticks[2]   -- left (move), right (camera)
+	-- a bumper held: the right stick picks targets (friend or enemy), it does not turn the camera
+	bumperHeld = false
+	if type(state.buttons) == "table" and C_GamePad.ButtonBindingToIndex then
+		for _, name in ipairs({ "PADLSHOULDER", "PADRSHOULDER" }) do
+			local okI, i = pcall(C_GamePad.ButtonBindingToIndex, name)
+			if okI and type(i) == "number" and state.buttons[i + 1] == true then bumperHeld = true end
+		end
+	end
 	for _, st in ipairs({ l, r }) do
 		if st then
 			st.x, st.y = st.x or 0, st.y or 0
@@ -445,7 +473,7 @@ Step = function(dt)
 			-- (and, with the camera still, the character has stopped turning: after left-then-right it
 			-- turns on for a moment, also when the stick passes straight ahead)
 			local turning = lastFacing and dt > 0 and math.abs(Wrap(facing - lastFacing)) / dt or 0
-			local charStill = StickX(right) ~= 0 or turning < math.rad(3)
+			local charStill = (not bumperHeld and not StickNotCamera() and StickX(right) ~= 0) or turning < math.rad(3)
 			if stickMoved < math.rad(40) and charStill then
 				steadyFor = steadyFor + dt
 			else
@@ -471,6 +499,7 @@ Step = function(dt)
 
 	if not stickKnown then steadyFor, lastStick = 0, nil end
 	local rx = StickX(right)
+	if bumperHeld or StickNotCamera() then rx = 0 end
 	local mode, err = "idle", nil
 	if known and camYaw then err = math.deg(Wrap(known - camYaw)) end
 	if tank and camYaw then
@@ -566,6 +595,8 @@ end
 -- settings (Options > AddOns > CameraCompass), kept in CameraCompassDB
 local DEFAULTS = {
 	showBar = true,
+	showDegrees = true,  -- the number in the middle of the bar
+	degreesPos = "middle",   -- top (above the bar), middle (in it), bottom (below it)
 	showCone = true,
 	coneLines = 90,      -- percent
 	coneFill = 20,       -- percent
@@ -632,6 +663,12 @@ local function ApplySettings()
 	end
 	if mapButton then mapButton:SetShown(Opt("showButton")) PlaceMapButton() end
 	under:SetShown(Opt("showBar"))
+	numFrame:SetShown(Opt("showBar") and Opt("showDegrees"))
+	local where = Opt("degreesPos")
+	readout:ClearAllPoints()
+	if where == "top" then readout:SetPoint("BOTTOM", numFrame, "TOP", 0, 2)
+	elseif where == "bottom" then readout:SetPoint("TOP", numFrame, "BOTTOM", 0, -2)
+	else readout:SetPoint("CENTER", numFrame, "CENTER", 0, 0) end
 	if not cone then return end
 	cone.holder:SetShown(Opt("showCone"))
 	local r, g, b = 1, 0.95, 0.7
@@ -685,11 +722,12 @@ end
 -- The settings window: CameraCompass's own, NOT a page in the game's Options window. (With the
 -- Gamepad UI, an addon page there taints the Options window's controller code when it closes.)
 local options
+local OpenDrop   -- (the settings' drop-down list, made with the window)
 local function Clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 local function MakeOptions()
 	if options then return options end
 	local f = CreateFrame("Frame", "CameraCompassOptions", UIParent, "BackdropTemplate")
-	f:SetSize(340, 532)
+	f:SetSize(680, 420)
 	f:SetPoint("CENTER")
 	f:SetFrameStrata("FULLSCREEN_DIALOG")
 	f:SetToplevel(true)
@@ -710,27 +748,117 @@ local function MakeOptions()
 	close:SetPoint("TOPRIGHT", -2, -2)
 
 	local rows, y = {}, -44
+	-- two columns: the bar on the left, the minimap on the right
+	local cols = {}
+	for i = 1, 2 do
+		local c = CreateFrame("Frame", nil, f)
+		c:SetPoint("TOPLEFT", (i - 1) * 340, 0)
+		c:SetSize(340, 1)
+		cols[i] = c
+	end
+	local col = cols[1]
+	local function Column(i) col, y = cols[i], -44 end
+	-- a section title with a line under it
+	local function Header(label)
+		y = y - 4
+		local t = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		t:SetPoint("TOPLEFT", col, "TOPLEFT", 14, y)
+		t:SetText(label)
+		local line = f:CreateTexture(nil, "ARTWORK")
+		line:SetColorTexture(1, 0.82, 0, 0.35)
+		line:SetHeight(1)
+		line:SetPoint("TOPLEFT", col, "TOPLEFT", 12, y - 16)
+		line:SetPoint("TOPRIGHT", col, "TOPLEFT", 328, y - 16)
+		y = y - 22
+	end
+	-- the drop-down list (own frames: no Blizzard menu code is used)
+	local drop = CreateFrame("Frame", nil, f, "BackdropTemplate")
+	drop:SetFrameStrata("FULLSCREEN_DIALOG")
+	drop:SetFrameLevel(f:GetFrameLevel() + 50)
+	drop:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8X8", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+		edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
+	drop:SetBackdropColor(0.08, 0.08, 0.1, 0.98)
+	drop:SetBackdropBorderColor(1, 0.82, 0)
+	drop:EnableMouse(true)
+	drop:Hide()
+	local dropItems, dropRow, dropSel = {}, nil, 1
+	local function DropSelect(i)
+		dropSel = (i - 1) % #dropRow.list + 1
+		for n, b in ipairs(dropItems) do b.hl:SetShown(n == dropSel) end
+	end
+	local function DropPick(i)
+		CameraCompassDB[dropRow.key] = dropRow.list[i][1]
+		ApplySettings()
+		dropRow.refresh()
+		drop:Hide()
+	end
+	function OpenDrop(row)
+		dropRow = row
+		for _, b in ipairs(dropItems) do b:Hide() end
+		for i, c in ipairs(row.list) do
+			local b = dropItems[i]
+			if not b then
+				b = CreateFrame("Button", nil, drop)
+				b:SetSize(150, 20)
+				b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+				b.text:SetPoint("LEFT", 8, 0)
+				b.hl = b:CreateTexture(nil, "BACKGROUND")
+				b.hl:SetAllPoints()
+				b.hl:SetColorTexture(1, 0.82, 0, 0.25)
+				b.swatch = b:CreateTexture(nil, "ARTWORK")
+				b.swatch:SetSize(14, 14)
+				b.swatch:SetPoint("RIGHT", -8, 0)
+				b:SetScript("OnEnter", function() DropSelect(i) end)
+				dropItems[i] = b
+			end
+			b:SetPoint("TOPLEFT", 4, -4 - (i - 1) * 20)
+			b.text:SetText(c[2])
+			-- the example: { value, name, r, g, b } is a colour; shape = "round" / "square"
+			b.swatch:SetTexCoord(0, 1, 0, 1)
+			if c[3] then
+				b.swatch:SetTexture("Interface\\Buttons\\WHITE8X8")
+				b.swatch:SetVertexColor(c[3], c[4], c[5])
+				b.swatch:Show()
+			elseif c.shape then
+				b.swatch:SetTexture(c.shape == "round" and "Interface\\CHARACTERFRAME\\TempPortraitAlphaMask"
+					or "Interface\\Buttons\\WHITE8X8")
+				b.swatch:SetVertexColor(0.85, 0.85, 0.85)
+				b.swatch:Show()
+			else
+				b.swatch:Hide()
+			end
+			b:SetScript("OnClick", function() DropPick(i) end)
+			b:Show()
+		end
+		drop:SetSize(158, #row.list * 20 + 8)
+		drop:ClearAllPoints()
+		drop:SetPoint("TOPRIGHT", row.plus, "BOTTOMRIGHT", 0, -2)
+		drop:Show()
+		DropSelect(row.index())
+	end
 	local function Row(label, value, minus, plus)
 		local text = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-		text:SetPoint("TOPLEFT", 16, y - 4)
+		text:SetPoint("TOPLEFT", col, "TOPLEFT", 16, y - 4)
 		text:SetText(label)
 		local val = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-		val:SetPoint("TOPRIGHT", -52, y - 4)
+		val:SetPoint("TOPRIGHT", col, "TOPLEFT", 340 - 52, y - 4)
 		local m = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
 		m:SetSize(22, 20) m:SetText("<") m:SetPoint("RIGHT", val, "LEFT", -6, 0)
 		local p = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-		p:SetSize(22, 20) p:SetText(">") p:SetPoint("TOPRIGHT", -16, y)
+		p:SetSize(22, 20) p:SetText(">") p:SetPoint("TOPRIGHT", col, "TOPLEFT", 340 - 16, y)
 		local function Refresh() val:SetText(value()) end
 		m:SetScript("OnClick", function() minus() ApplySettings() Refresh() end)
 		p:SetScript("OnClick", function() plus() ApplySettings() Refresh() end)
 		local hl = f:CreateTexture(nil, "BACKGROUND", nil, 1)
 		hl:SetColorTexture(1, 0.82, 0, 0.18)
-		hl:SetPoint("TOPLEFT", 8, y + 3)
-		hl:SetPoint("TOPRIGHT", -8, y + 3)
+		hl:SetPoint("TOPLEFT", col, "TOPLEFT", 8, y + 3)
+		hl:SetPoint("TOPRIGHT", col, "TOPLEFT", 340 - 8, y + 3)
 		hl:SetHeight(26)
 		hl:Hide()
-		rows[#rows + 1] = { refresh = Refresh, minus = m, plus = p, hl = hl }
+		local entry = { refresh = Refresh, minus = m, plus = p, hl = hl, col = col == cols[2] and 2 or 1, val = val }
+		rows[#rows + 1] = entry
 		y = y - 26
+		return entry
 	end
 	local function Toggle(label, key)
 		local function flip() CameraCompassDB[key] = not Opt(key) end
@@ -746,11 +874,21 @@ local function MakeOptions()
 			for i, c in ipairs(list) do if c[1] == Opt(key) then return i end end
 			return 1
 		end
-		Row(label, function() return list[Index()][2] end,
+		local entry = Row(label, function() return list[Index()][2] end,
 			function() CameraCompassDB[key] = list[(Index() - 2) % #list + 1][1] end,
 			function() CameraCompassDB[key] = list[Index() % #list + 1][1] end)
+		entry.list, entry.key, entry.index = list, key, Index
+		entry.press = function() OpenDrop(entry) end
+		local hit = CreateFrame("Button", nil, f)
+		hit:SetPoint("TOPLEFT", entry.minus, "TOPRIGHT", 2, 0)
+		hit:SetPoint("BOTTOMRIGHT", entry.plus, "BOTTOMLEFT", -2, 0)
+		hit:SetScript("OnClick", entry.press)
 	end
+	Column(1)
+	Header("Compass bar")
 	Toggle("Compass bar", "showBar")
+	Toggle("Degrees", "showDegrees")
+	Choice("Degrees position", "degreesPos", { { "top", "Above" }, { "middle", "In the bar" }, { "bottom", "Below" } })
 	Number("Bar length", "barLength", 50, 250, 10)
 	Number("Bar thickness", "barHeight", 16, 60, 2, "%d")
 	-- moving it with the controller: 10 pixels a press
@@ -763,6 +901,11 @@ local function MakeOptions()
 	Row("Move bar left / right", function() return Pos(1) end, function() Nudge(-10, 0) end, function() Nudge(10, 0) end)
 	Row("Move bar down / up", function() return Pos(2) end, function() Nudge(0, -10) end, function() Nudge(0, 10) end)
 	Toggle("Lock bar (no mouse drag)", "barLocked")
+	Header("Quest icons")
+	Toggle("Show quest icons", "showQuests")
+	Number("Quests shown (nearest)", "questCount", 1, 10, 1, "%d")
+	Column(2)
+	Header("Minimap cone")
 	Toggle("Minimap cone", "showCone")
 	Number("Cone border lines", "coneLines", 0, 100, 5)
 	Number("Cone border thickness", "coneThick", 1, 5, 1, "%d")
@@ -770,12 +913,12 @@ local function MakeOptions()
 	Number("Cone width", "coneWidth", 30, 120, 10, "%d°")
 	Number("Cone length", "coneLength", 30, 100, 5)
 	local colors = {}
-	for _, c in ipairs(COLORS) do colors[#colors + 1] = { c[1], c[2] } end
+	for _, c in ipairs(COLORS) do colors[#colors + 1] = { c[1], c[2], c[3], c[4], c[5] } end
 	Choice("Cone colour", "coneColor", colors)
-	Choice("Minimap shape", "mapShape", { { "auto", "Automatic" }, { "round", "Round" }, { "square", "Square" } })
+	Choice("Minimap shape", "mapShape", { { "auto", "Automatic" }, { "round", "Round", shape = "round" },
+		{ "square", "Square", shape = "square" } })
+	Header("Minimap button")
 	Toggle("Minimap button", "showButton")
-	Toggle("Quest icons", "showQuests")
-	Number("Quests shown (nearest)", "questCount", 1, 10, 1, "%d")
 
 	local reset = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
 	reset:SetSize(120, 22)
@@ -804,7 +947,7 @@ local function MakeOptions()
 	end
 	local hint = f:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	hint:SetPoint("BOTTOM", reset, "TOP", 0, 6)
-	hint:SetText("D-pad: choose and change   A: press   B: close")
+	hint:SetText("D-pad: choose and change   Bumpers: left / right column   A: press   B: close")
 	local catcher = CreateFrame("Frame", nil, UIParent)
 	catcher:SetFrameStrata("TOOLTIP")
 	catcher:SetSize(1, 1)
@@ -814,19 +957,46 @@ local function MakeOptions()
 	local function Propagate(on)
 		if not InCombatLockdown() then catcher:SetPropagateKeyboardInput(on) end
 	end
-	local KEYS = { PADDUP = true, PADDDOWN = true, PADDLEFT = true, PADDRIGHT = true, PAD1 = true, PAD2 = true }
+	local KEYS = { PADDUP = true, PADDDOWN = true, PADDLEFT = true, PADDRIGHT = true, PAD1 = true, PAD2 = true,
+		PADLSHOULDER = true, PADRSHOULDER = true }
+	-- the bumpers: to the other column, at the same place in it (or its last row)
+	local function ToColumn(c)
+		local r = rows[sel]
+		if r.col == c then return end
+		local place = 0
+		for n = 1, sel do if rows[n].col == r.col then place = place + 1 end end
+		local found, count = nil, 0
+		for n, row in ipairs(rows) do
+			if row.col == c then
+				count = count + 1
+				found = n
+				if count == place then break end
+			end
+		end
+		if found then Select(found) end
+	end
 	catcher:SetScript("OnGamePadButtonDown", function(_, key)
 		local handled = f:IsShown() and KEYS[key] == true
 		Propagate(not handled)
 		if not handled then return end
 		down[key] = true
+		if drop:IsShown() then
+			if key == "PADDUP" then DropSelect(dropSel - 1)
+			elseif key == "PADDDOWN" then DropSelect(dropSel + 1)
+			elseif key == "PAD1" then DropPick(dropSel)
+			elseif key == "PAD2" then drop:Hide() end
+			return
+		end
 		local r = rows[sel]
 		if key == "PADDUP" then Select(sel - 1)
 		elseif key == "PADDDOWN" then Select(sel + 1)
 		elseif key == "PADDLEFT" then r.minus:Click()
 		elseif key == "PADDRIGHT" then r.plus:Click()
-		elseif key == "PAD1" then (r.press or r.plus):Click()
-		elseif key == "PAD2" then f:Hide() end
+		elseif key == "PAD1" then
+			if type(r.press) == "function" then r.press() else (r.press or r.plus):Click() end
+		elseif key == "PAD2" then f:Hide()
+		elseif key == "PADLSHOULDER" then ToColumn(1)
+		elseif key == "PADRSHOULDER" then ToColumn(2) end
 	end)
 	catcher:SetScript("OnGamePadButtonUp", function(_, key)
 		local handled = down[key] == true
@@ -834,17 +1004,50 @@ local function MakeOptions()
 		Propagate(not handled)
 		if not f:IsShown() and next(down) == nil then catcher:Hide() end
 	end)
+	-- BumperTap (Steam Input sends a key on a bumper tap, bound to targeting): those keys work as
+	-- the bumpers here too. Found the same way: keys (not controller buttons) bound to targeting;
+	-- "previous" goes with the left bumper, "nearest"/"next" with the right, and the wheel up/down.
+	local TAP_ACTIONS = {
+		TARGETPREVIOUSENEMY = 1, TARGETPREVIOUSENEMYPLAYER = 1, TARGETPREVIOUSFRIEND = 1,
+		TARGETPREVIOUSFRIENDPLAYER = 1, TARGETPREVIOUSANY = 1,
+		TARGETNEARESTENEMY = 2, TARGETNEARESTENEMYPLAYER = 2, TARGETNEARESTFRIEND = 2,
+		TARGETNEARESTFRIENDPLAYER = 2, TARGETNEARESTANY = 2,
+	}
+	local tapKeys = {}
+	local function FindTapKeys()
+		wipe(tapKeys)
+		for action, c in pairs(TAP_ACTIONS) do
+			for _, key in ipairs({ GetBindingKey(action) }) do
+				if type(key) == "string" and not key:find("PAD", 1, true) then
+					local base = key:match("([^%-]+)$")
+					tapKeys[base] = (base == "MOUSEWHEELUP" and 1) or (base == "MOUSEWHEELDOWN" and 2) or c
+				end
+			end
+		end
+	end
+	catcher:SetScript("OnKeyDown", function(_, key)
+		if type(key) ~= "string" or key:find("PAD", 1, true) then return end   -- (the controller's own buttons: above)
+		local c = f:IsShown() and tapKeys[key]
+		Propagate(not c)
+		if c then ToColumn(c) end
+	end)
+	catcher:SetScript("OnKeyUp", function(_, key)
+		if type(key) == "string" and not key:find("PAD", 1, true) then Propagate(true) end
+	end)
 	f:SetScript("OnShow", function()
 		for _, r in ipairs(rows) do r.refresh() end
 		Select(sel)
 		wipe(down)
 		if not InCombatLockdown() then
+			FindTapKeys()
 			catcher:Show()
 			catcher:EnableGamePadButton(true)
+			catcher:EnableKeyboard(true)
 			Propagate(true)
 		end
 	end)
 	f:SetScript("OnHide", function()
+		drop:Hide()
 		-- (the release of the button that closed it is still kept from the game)
 		if next(down) == nil or InCombatLockdown() then catcher:Hide() end
 	end)
