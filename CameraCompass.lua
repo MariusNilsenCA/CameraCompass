@@ -20,6 +20,34 @@ local PX = WIDTH / SPAN          -- pixels per degree
 
 local function Secret(v) return issecretvalue and issecretvalue(v) end
 
+-- Profiles: CameraCompassDB.profiles[name] holds the settings, CameraCompassDB.chars[character]
+-- the profile a character picked. Every character uses "Default" unless it picked another.
+local P = {}   -- this character's profile: its settings
+local function CharKey()
+	local g = UnitGUID and UnitGUID("player")
+	if g and not Secret(g) then return g end
+end
+local function ProfileName()
+	local db, key = CameraCompassDB, CharKey()
+	local n = db and db.chars and key and db.chars[key]
+	if n and db.profiles and db.profiles[n] then return n end
+	return "Default"
+end
+local function LoadProfiles()
+	CameraCompassDB = CameraCompassDB or {}
+	local db = CameraCompassDB
+	if not db.profiles then
+		-- (the settings from before profiles become the Default profile)
+		local def = {}
+		for k, v in pairs(db) do if k ~= "driftLog" then def[k] = v end end
+		for k in pairs(def) do db[k] = nil end
+		db.profiles = { Default = def }
+	end
+	db.profiles.Default = db.profiles.Default or {}
+	db.chars = db.chars or {}
+	P = db.profiles[ProfileName()]
+end
+
 --------------------------------------------------------------------------------
 -- The bar
 --------------------------------------------------------------------------------
@@ -99,18 +127,17 @@ numFrame:EnableMouse(false)
 readout:SetParent(numFrame)
 
 bar:SetScript("OnDragStart", function(self)
-	if CameraCompassDB and CameraCompassDB.barLocked then return end
+	if P.barLocked then return end
 	self:StartMoving()
 end)
 bar:SetScript("OnDragStop", function(self)
 	self:StopMovingOrSizing()
 	local point, _, relPoint, x, y = self:GetPoint()
-	CameraCompassDB = CameraCompassDB or {}
-	CameraCompassDB.pos = { point, relPoint, x, y }
+	P.pos = { point, relPoint, x, y }
 end)
 
 local function Restore()
-	local pos = CameraCompassDB and CameraCompassDB.pos
+	local pos = P.pos
 	bar:ClearAllPoints()
 	if pos then bar:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
 	else bar:SetPoint("BOTTOM", UIParent, "BOTTOM", 0, 24) end
@@ -158,22 +185,42 @@ end
 local ICONS = {
 	turnin  = { atlas = "QuestTurnin", file = "Interface\\GossipFrame\\ActiveQuestIcon" },
 	other   = { atlas = "QuestNormal", file = "Interface\\GossipFrame\\AvailableQuestIcon" },
-	monster = { file = "Interface\\Cursor\\Attack" },    -- kill: sword
-	item    = { file = "Interface\\Cursor\\LootAll" },   -- loot / drop: bag
-	object  = { file = "Interface\\Cursor\\Interact" },  -- use / click something: gear
+	-- (the minimap's own pictures: no mouse-cursor tip in the corner)
+	monster = { atlas = "Battlemaster", file = "Interface\\Minimap\\Tracking\\BattleMaster" },   -- kill: crossed swords
+	item    = { atlas = "Banker", file = "Interface\\Minimap\\Tracking\\Banker" },   -- loot / drop: the minimap's bag (no cursor tip)
+	object  = { atlas = "questlog-icon-setting", file = "Interface\\Minimap\\Tracking\\Repair" },   -- use / click something: gear
 }
 local NEAR, FAR = 40, 1000          -- yards: full size and strength at NEAR, smallest and faintest at FAR
 local BIG, SMALL = 22, 11           -- icon size in pixels (far away: half size)
 local MAX_ICONS = 3                 -- icons per quest (one per kind of objective left)
 
-local markLayer = CreateFrame("Frame", nil, bar)   -- above the strip, under the fades
-markLayer:SetAllPoints()
+-- (not the bar's child: the bar cuts off what sticks out, and an icon, its glow or a dot may)
+local markLayer = CreateFrame("Frame", nil, UIParent)
+markLayer:SetAllPoints(bar)
+markLayer:SetFrameStrata(bar:GetFrameStrata())
 markLayer:SetFrameLevel(strip:GetFrameLevel() + 1)
+markLayer:SetShown(bar:IsShown())
+bar:HookScript("OnShow", function() markLayer:Show() end)
+bar:HookScript("OnHide", function() markLayer:Hide() end)
 
+local markSet = { quest = 1, party = 1 }   -- icon sizes (ApplySettings fills it in)
 local marks = {}      -- frames, reused
 local targets = {}    -- { deg, dist, kinds = { ... } }, nearest first
 
-local function SetIcon(tex, kind)
+local function SetIcon(tex, kind, class)
+	tex:SetVertexColor(1, 1, 1, 1)
+	if kind == "party" then   -- a party member: the minimap's dot, in the class colour
+		if C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo("WhiteCircle-RaidBlips") then
+			tex:SetAtlas("WhiteCircle-RaidBlips")
+		else
+			tex:SetTexture("Interface\\Minimap\\PartyRaidBlips")
+			tex:SetTexCoord(0.875, 1, 0, 0.25)
+		end
+		local col = class and ((C_ClassColor and C_ClassColor.GetClassColor and C_ClassColor.GetClassColor(class))
+			or (RAID_CLASS_COLORS and RAID_CLASS_COLORS[class]))
+		if col then tex:SetVertexColor(col.r, col.g, col.b, 1) end
+		return
+	end
 	local icon = ICONS[kind] or ICONS.other
 	if icon.atlas and C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(icon.atlas) then
 		tex:SetAtlas(icon.atlas)
@@ -186,15 +233,40 @@ local function SetIcon(tex, kind)
 	end
 end
 
+-- an icon's shape as a mask (the same pictures as SetIcon)
+local function MaskIcon(mask, kind)
+	local function HasAtlas(a) return C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(a) end
+	if kind == "party" then
+		if HasAtlas("WhiteCircle-RaidBlips") then mask:SetAtlas("WhiteCircle-RaidBlips")
+		else mask:SetTexture("Interface\\CharacterFrame\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE") end
+		return
+	end
+	local icon = ICONS[kind] or ICONS.other
+	if icon.atlas and HasAtlas(icon.atlas) then mask:SetAtlas(icon.atlas) return end
+	mask:SetTexture(icon.file, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+end
+
 local function Mark(i)
 	local m = marks[i]
 	if m then return m end
 	m = CreateFrame("Frame", nil, markLayer)
 	m:SetSize(BIG, BIG)
-	m.tex = {}
+	m.tex, m.out = {}, {}
 	for j = 1, MAX_ICONS do
 		local t = m:CreateTexture(nil, "ARTWORK")
 		m.tex[j] = t
+		-- the outline while in the middle: solid gold in the icon's own shape (the icon used as a
+		-- mask on a gold square), a little out in 8 directions
+		m.out[j] = {}
+		for k = 1, 8 do
+			local o = m:CreateTexture(nil, "BORDER")
+			o:SetColorTexture(1, 0.82, 0, 1)
+			o.mask = m:CreateMaskTexture()
+			o.mask:SetAllPoints(o)
+			o:AddMaskTexture(o.mask)
+			o:Hide()
+			m.out[j][k] = o
+		end
 	end
 	marks[i] = m
 	return m
@@ -210,11 +282,11 @@ local function WorldPos(mapID, x, y)   -- yards: first north, then west
 	if not (C_Map.GetWorldPosFromMapPos and CreateVector2D) then return end
 	vec = vec or CreateVector2D(0, 0)
 	vec:SetXY(x, y)
-	local ok, _, pos = pcall(C_Map.GetWorldPosFromMapPos, mapID, vec)
+	local ok, cont, pos = pcall(C_Map.GetWorldPosFromMapPos, mapID, vec)
 	if not ok or not pos then return end
 	local n, w = XY(pos)
 	if not n or Secret(n) or Secret(w) then return end
-	return n, w
+	return n, w, (not Secret(cont)) and cont or nil   -- (and the continent: yards compare only on one)
 end
 
 -- the quest's icons: a ? when it is ready to hand in, else one per kind of objective left
@@ -234,7 +306,69 @@ local function Kinds(questID)
 	return kinds
 end
 
-local function ScanQuests(count)
+-- a group member's place: from the map, else from UnitPosition (then with the player's own,
+-- in the same yards). Returns its north, west and the player's north, west to compare with.
+-- the zone a map belongs to (a town or cave map climbs to its zone; Enum.UIMapType.Zone = 3)
+local function ZoneOf(m)
+	for _ = 1, 10 do
+		local info = m and C_Map.GetMapInfo and C_Map.GetMapInfo(m)
+		if not info or Secret(info.mapType) then return m end
+		if info.mapType <= 3 or not info.parentMapID or info.parentMapID == 0 then return m end
+		m = info.parentMapID
+	end
+	return m
+end
+local function PartyPos(mapID, unit, pn, pw, myCont)
+	-- (the member's own map first, as Polestar does: a town or cave map is not the zone's;
+	-- world yards are the same on both)
+	local own = C_Map.GetBestMapForUnit(unit)
+	if own and Secret(own) then own = nil end
+	-- in another zone, or the game does not say: not shown
+	if not own or ZoneOf(own) ~= ZoneOf(mapID) then return end
+	for _, m in ipairs({ own or mapID, mapID }) do
+		local okp, upos = pcall(C_Map.GetPlayerMapPosition, m, unit)
+		if okp and upos and not Secret(upos) then
+			local ux, uy = XY(upos)
+			if ux and not Secret(ux) and not Secret(uy) and not (ux == 0 and uy == 0) then
+				local un, uw, ucont = WorldPos(m, ux, uy)
+				-- (another continent: its yards are not ours, so no direction)
+				if un and (not ucont or not myCont or ucont == myCont) then return un, uw, pn, pw end
+			end
+		end
+	end
+	if UnitPosition then
+		local ok1, a, b, _, i1 = pcall(UnitPosition, unit)
+		local ok2, c, d, _, i2 = pcall(UnitPosition, "player")
+		if ok1 and ok2 and a and c and not Secret(a) and not Secret(b) and not Secret(c) and not Secret(d)
+			and not Secret(i1) and not Secret(i2) and i1 == i2 then
+			return a, b, c, d
+		end
+	end
+end
+local function PartyDebug()
+	local mapID = C_Map.GetBestMapForUnit("player")
+	print("CameraCompass party: in group", tostring(IsInGroup()), " raid", tostring(IsInRaid()), " map", tostring(mapID),
+		" setting", tostring(P.showParty))
+	local raid = IsInRaid()
+	for i = 1, raid and 40 or 4 do
+		local unit = (raid and "raid" or "party") .. i
+		if UnitExists(unit) then
+			local own = C_Map.GetBestMapForUnit(unit)
+			local okp, upos = pcall(C_Map.GetPlayerMapPosition, (not Secret(own) and own) or mapID, unit)
+			local mx, my
+			if okp and upos then
+				if Secret(upos) then mx = "secret" else mx, my = XY(upos) end
+			end
+			local ok1, a, b = pcall(UnitPosition, unit)
+			print(("  %s %s (map " .. tostring(Secret(own) and "secret" or own) .. "): pos %s,%s  world %s,%s  same unit as me %s"):format(unit, tostring(Secret(UnitName(unit)) and "secret" or UnitName(unit)),
+				tostring(Secret(mx) and "secret" or mx), tostring(Secret(my) and "secret" or my),
+				tostring(ok1 and (Secret(a) and "secret" or a)), tostring(ok1 and (Secret(b) and "secret" or b)),
+				tostring(UnitIsUnit(unit, "player"))))
+		end
+	end
+end
+
+local function ScanQuests(count, quests, party)
 	wipe(targets)
 	if not (C_Map and C_Map.GetBestMapForUnit and C_QuestLog and C_QuestLog.GetQuestsOnMap) then return end
 	local mapID = C_Map.GetBestMapForUnit("player")
@@ -243,10 +377,10 @@ local function ScanQuests(count)
 	if not ok or not pos or Secret(pos) then return end   -- (no position: in an instance)
 	local px, py = XY(pos)
 	if not px or Secret(px) or Secret(py) then return end
-	local pn, pw = WorldPos(mapID, px, py)
+	local pn, pw, myCont = WorldPos(mapID, px, py)
 	if not pn then return end
 	local ok2, list = pcall(C_QuestLog.GetQuestsOnMap, mapID)   -- (this zone's map only)
-	if not ok2 or type(list) ~= "table" then return end
+	if not quests or not ok2 or type(list) ~= "table" then list = {} end
 	for _, q in ipairs(list) do
 		if q.questID and q.x and q.y and not Secret(q.x) then
 			local qn, qw = WorldPos(mapID, q.x, q.y)
@@ -263,6 +397,39 @@ local function ScanQuests(count)
 	table.sort(targets, function(a, b) return a.dist < b.dist end)
 	for i = #targets, count + 1, -1 do targets[i] = nil end
 	for _, t in ipairs(targets) do t.kinds = Kinds(t.questID) end
+	-- party (or raid) members on this map: the game gives their place in the open world only
+	if party and IsInGroup and IsInGroup() then
+		local raid = IsInRaid and IsInRaid()
+		for i = 1, raid and 40 or 4 do
+			local unit = (raid and "raid" or "party") .. i
+			if UnitExists(unit) and not UnitIsUnit(unit, "player") then
+				local un, uw, bn, bw = PartyPos(mapID, unit, pn, pw, myCont)
+				if un then
+					do
+						local dn, de = un - bn, -(uw - bw)
+						-- first and last name: on Forever, UnitName's second answer is the surname
+						-- (other clients give a realm there: never shown)
+						local name, surname = UnitName(unit)
+						if Secret(name) or Secret(surname) then name, surname = nil, nil end
+						if name and surname and surname ~= "" and not name:find(" ", 1, true) then
+							local c = Constants and Constants.CharacterNameSeparatorConsts
+							local sep = c and type(c.CHARACTERNAME_SURNAME_SEPARATOR) == "string"
+								and c.CHARACTERNAME_SURNAME_SEPARATOR ~= "" and c.CHARACTERNAME_SURNAME_SEPARATOR or " "
+							name = name .. sep .. surname
+						end
+						local _, class = UnitClass(unit)
+						if Secret(class) then class = nil end
+						targets[#targets + 1] = {
+							deg = math.deg(math.atan2(de, dn)) % 360,
+							dist = math.sqrt(dn * dn + de * de),
+							kinds = { "party" }, class = class, name = name or "?",
+						}
+					end
+				end
+			end
+		end
+		table.sort(targets, function(a, b) return a.dist < b.dist end)
+	end
 end
 
 local function LayoutMarks()   -- sizes and pictures (after each scan)
@@ -271,29 +438,69 @@ local function LayoutMarks()   -- sizes and pictures (after each scan)
 		-- further away: smaller and fainter
 		local f = math.max(0, math.min(1, (t.dist - NEAR) / (FAR - NEAR)))
 		local size = BIG - (BIG - SMALL) * math.sqrt(f)   -- (shrinks with the fade)
+		-- (the sizes set in the settings; a party dot at 100% is small, like on the minimap)
+		if t.kinds and t.kinds[1] == "party" then size = size * 0.55 * markSet.party
+		else size = size * markSet.quest end
 		t.alpha = 1 - 0.85 * math.sqrt(f)   -- (fades fast at first, so a little further is already fainter)
 		local n = #t.kinds
 		m:SetSize(size * n, size)
 		for j = 1, MAX_ICONS do
 			local tex = m.tex[j]
 			if j <= n then
-				SetIcon(tex, t.kinds[j])
+				SetIcon(tex, t.kinds[j], t.class)
 				tex:SetSize(size, size)
 				tex:ClearAllPoints()
 				tex:SetPoint("LEFT", m, "LEFT", (j - 1) * size, 0)
 				tex:Show()
+				for k, o in ipairs(m.out[j]) do
+					local a = (k - 1) * math.pi / 4
+					MaskIcon(o.mask, t.kinds[j])
+					o:SetSize(size, size)
+					o:ClearAllPoints()
+					o:SetPoint("CENTER", tex, "CENTER", 2 * math.cos(a), 2 * math.sin(a))
+				end
 			else
 				tex:Hide()
 			end
 		end
+		m.n, m.sel = n, nil
 		-- the nearest is drawn on top
 		m:SetFrameLevel(markLayer:GetFrameLevel() + #targets - i + 1)
 	end
 	for i = #targets + 1, #marks do marks[i]:Hide() end
 end
 
+-- the selected quest's name (and how far), under the bar
+local questName
+local QuestText
+local nameSet = { show = true, pos = "bottom", degAt = nil }   -- (ApplySettings fills it in)
+local function QuestLabel()
+	if questName then return questName end
+	local holder = CreateFrame("Frame", nil, UIParent)
+	holder:SetAllPoints(bar)
+	holder:SetFrameStrata(bar:GetFrameStrata())
+	holder:SetFrameLevel(numFrame:GetFrameLevel() + 1)
+	questName = holder:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	questName:SetShadowOffset(1, -1)
+	questName:Hide()
+	return questName
+end
+local function Str(v) return type(v) == "string" and not Secret(v) and v ~= "" and v or nil end
+function QuestText(id)   -- the first objective not done; done: "Turn in" and the quest's name
+	local title = C_QuestLog.GetTitleForQuestID and Str(C_QuestLog.GetTitleForQuestID(id))
+	local ok, done = pcall(C_QuestLog.IsComplete, id)
+	if ok and done == true then return title and ("Turn in: " .. title) or "Turn in" end
+	local ok2, objs = pcall(C_QuestLog.GetQuestObjectives, id)
+	if ok2 and type(objs) == "table" then
+		for _, o in ipairs(objs) do
+			if o.finished == false and Str(o.text) then return o.text end
+		end
+	end
+	return title
+end
 local function DrawMarks(heading)   -- each frame: the icons to their place on the bar
 	local half = bar:GetWidth() / 2
+	local picked
 	for i, t in ipairs(targets) do
 		local m = marks[i]
 		local off = ((t.deg - heading + 540) % 360 - 180) * PX
@@ -302,9 +509,48 @@ local function DrawMarks(heading)   -- each frame: the icons to their place on t
 		else
 			m:ClearAllPoints()
 			m:SetPoint("CENTER", bar, "CENTER", off, 0)
-			m:SetAlpha(t.alpha * EdgeFade(math.abs(off) / half))
+			-- in the middle (the icon over the centre line): outlined, glowing and fully visible
+			-- (a party dot is small: it counts as in the middle within 5 degrees each side)
+			local zone = m:GetWidth() / 2
+			if t.kinds and t.kinds[1] == "party" then zone = math.max(zone, 5 * PX) end
+			local sel = math.abs(off) <= zone
+			if sel ~= m.sel then
+				m.sel = sel
+				for j = 1, MAX_ICONS do
+					for _, o in ipairs(m.out[j]) do o:SetShown(sel and j <= m.n) end
+				end
+			end
+			m:SetAlpha(sel and 1 or t.alpha * EdgeFade(math.abs(off) / half))
+			if sel and not picked then picked = t end   -- (the nearest one in the middle)
 			m:Show()
 		end
+	end
+	local label = QuestLabel()
+	if picked and nameSet.show and bar:IsShown() then
+		-- the objective still to do (looked up again twice a second: the count goes up)
+		local now = GetTime()
+		local key = picked.questID or picked.name
+		if label.key ~= key or now - (label.t or 0) > 0.5 then
+			label.key, label.t = key, now
+			label.title = picked.name or QuestText(picked.questID)
+		end
+		if label.title then
+			-- above or below the bar; past the degrees when they are on the same side
+			label:ClearAllPoints()
+			if nameSet.pos == "top" then
+				if nameSet.degAt == "top" then label:SetPoint("BOTTOM", readout, "TOP", 0, 2)
+				else label:SetPoint("BOTTOM", bar, "TOP", 0, 3) end
+			else
+				if nameSet.degAt == "bottom" then label:SetPoint("TOP", readout, "BOTTOM", 0, -2)
+				else label:SetPoint("TOP", bar, "BOTTOM", 0, -3) end
+			end
+			label:SetFormattedText("%s  |cffffffff%d yd|r", label.title, picked.dist)
+			label:Show()
+		else
+			label:Hide()
+		end
+	else
+		label:Hide()
 	end
 end
 
@@ -611,7 +857,12 @@ local DEFAULTS = {
 	showButton = true,   -- the minimap button
 	buttonAngle = 200,
 	showQuests = true,   -- quest icons on the bar
-	questCount = 5,      -- the nearest this many quests of the zone   -- where on the minimap's edge (degrees, 0 = right, counter-clockwise)
+	questCount = 5,
+	showParty = true,    -- party and raid members on the bar
+	questSize = 100,     -- percent
+	partySize = 100,     -- percent
+	showQuestName = true,   -- the name of the quest in the middle of the bar
+	questNamePos = "bottom",   -- top (above the bar) or bottom (below it)      -- the nearest this many quests of the zone   -- where on the minimap's edge (degrees, 0 = right, counter-clockwise)
 }
 local COLORS = {
 	{ "yellow", "Light yellow", 1, 0.95, 0.7 },
@@ -623,7 +874,7 @@ local COLORS = {
 	{ "purple", "Purple", 0.8, 0.5, 1 },
 }
 local function Opt(key)
-	local v = CameraCompassDB and CameraCompassDB[key]
+	local v = CameraCompassDB and P[key]
 	if v == nil then return DEFAULTS[key] end
 	return v
 end
@@ -665,6 +916,10 @@ local function ApplySettings()
 	under:SetShown(Opt("showBar"))
 	numFrame:SetShown(Opt("showBar") and Opt("showDegrees"))
 	local where = Opt("degreesPos")
+	nameSet.show, nameSet.pos = Opt("showQuestName"), Opt("questNamePos")
+	markSet.quest = (tonumber(Opt("questSize")) or 100) / 100
+	markSet.party = (tonumber(Opt("partySize")) or 100) / 100
+	nameSet.degAt = (Opt("showBar") and Opt("showDegrees")) and where or nil
 	readout:ClearAllPoints()
 	if where == "top" then readout:SetPoint("BOTTOM", numFrame, "TOP", 0, 2)
 	elseif where == "bottom" then readout:SetPoint("TOP", numFrame, "BOTTOM", 0, -2)
@@ -727,7 +982,7 @@ local function Clamp(v, lo, hi) return math.max(lo, math.min(hi, v)) end
 local function MakeOptions()
 	if options then return options end
 	local f = CreateFrame("Frame", "CameraCompassOptions", UIParent, "BackdropTemplate")
-	f:SetSize(680, 420)
+	f:SetSize(840, 600)
 	f:SetPoint("CENTER")
 	f:SetFrameStrata("FULLSCREEN_DIALOG")
 	f:SetToplevel(true)
@@ -752,8 +1007,8 @@ local function MakeOptions()
 	local cols = {}
 	for i = 1, 2 do
 		local c = CreateFrame("Frame", nil, f)
-		c:SetPoint("TOPLEFT", (i - 1) * 340, 0)
-		c:SetSize(340, 1)
+		c:SetPoint("TOPLEFT", (i - 1) * 420, 0)
+		c:SetSize(420, 1)
 		cols[i] = c
 	end
 	local col = cols[1]
@@ -768,7 +1023,7 @@ local function MakeOptions()
 		line:SetColorTexture(1, 0.82, 0, 0.35)
 		line:SetHeight(1)
 		line:SetPoint("TOPLEFT", col, "TOPLEFT", 12, y - 16)
-		line:SetPoint("TOPRIGHT", col, "TOPLEFT", 328, y - 16)
+		line:SetPoint("TOPRIGHT", col, "TOPLEFT", 408, y - 16)
 		y = y - 22
 	end
 	-- the drop-down list (own frames: no Blizzard menu code is used)
@@ -787,7 +1042,7 @@ local function MakeOptions()
 		for n, b in ipairs(dropItems) do b.hl:SetShown(n == dropSel) end
 	end
 	local function DropPick(i)
-		CameraCompassDB[dropRow.key] = dropRow.list[i][1]
+		if dropRow.onPick then dropRow.onPick(dropRow.list[i][1]) else P[dropRow.key] = dropRow.list[i][1] end
 		ApplySettings()
 		dropRow.refresh()
 		drop:Hide()
@@ -830,44 +1085,139 @@ local function MakeOptions()
 			b:SetScript("OnClick", function() DropPick(i) end)
 			b:Show()
 		end
-		drop:SetSize(158, #row.list * 20 + 8)
+		local w = math.max(158, row.field and row.field:GetWidth() or 0)
+		for _, b in ipairs(dropItems) do b:SetWidth(w - 8) end
+		drop:SetSize(w, #row.list * 20 + 8)
 		drop:ClearAllPoints()
-		drop:SetPoint("TOPRIGHT", row.plus, "BOTTOMRIGHT", 0, -2)
+		drop:SetPoint("TOP", row.field or row.plus, "BOTTOM", 0, -2)
 		drop:Show()
 		DropSelect(row.index())
 	end
-	local function Row(label, value, minus, plus)
-		local text = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-		text:SetPoint("TOPLEFT", col, "TOPLEFT", 16, y - 4)
+	-- the Settings panel's look: gold labels, check boxes, yellow square arrows, a grey field
+	local COLW = 420
+	local function HasAtlas(name) return C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo(name) end
+	local function Arrow(dir)   -- dir: "back" or "next"
+		local ok, b = pcall(CreateFrame, "Button", nil, f, "WowStyle2IconButtonTemplate")
+		if ok and b and HasAtlas("common-dropdown-icon-" .. dir) then
+			b.normalAtlas, b.disabledAtlas = "common-dropdown-icon-" .. dir, "common-dropdown-icon-" .. dir .. "-disabled"
+			if b.OnButtonStateChanged then b:OnButtonStateChanged() end
+			return b
+		end
+		b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+		b:SetSize(22, 20)
+		b:SetText(dir == "back" and "<" or ">")
+		return b
+	end
+	local function Field()   -- the grey drop-down field: Blizzard's own (the Settings panel's)
+		local ok, dd = pcall(CreateFrame, "DropdownButton", nil, f, "WowStyle2DropdownTemplate")
+		if ok and dd then
+			-- (only its look: our own list opens, not Blizzard's menu)
+			dd:SetScript("OnMouseDown", function(self) if self.press then self.press() end end)
+			dd:SetScript("OnMouseUp", nil)
+			dd:SetScript("OnClick", nil)
+			local fs = dd.Text
+			if not fs then
+				fs = dd:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+				fs:SetPoint("CENTER")
+			end
+			dd.text = fs
+			return dd
+		end
+		local b = CreateFrame("Button", nil, f)
+		b:SetHeight(24)
+		local bg = b:CreateTexture(nil, "BACKGROUND")
+		bg:SetAllPoints()
+		if HasAtlas("common-dropdown-c-button") then
+			bg:SetAtlas("common-dropdown-c-button")
+			if bg.SetTextureSliceMargins then bg:SetTextureSliceMargins(12, 12, 12, 12) end
+		else
+			bg:SetColorTexture(0.2, 0.2, 0.2, 0.9)
+		end
+		local lit = b:CreateTexture(nil, "HIGHLIGHT")
+		lit:SetAllPoints()
+		if HasAtlas("common-dropdown-c-button-hover-1") then
+			lit:SetAtlas("common-dropdown-c-button-hover-1")
+			if lit.SetTextureSliceMargins then lit:SetTextureSliceMargins(12, 12, 12, 12) end
+			lit:SetBlendMode("ADD")
+		else
+			lit:SetColorTexture(1, 1, 1, 0.1)
+		end
+		b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+		b.text:SetPoint("CENTER")
+		return b
+	end
+	-- kind: "check" (value returns true/false), "number", "choice"
+	local function Row(label, value, minus, plus, kind)
+		local text = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+		text:SetPoint("LEFT", col, "TOPLEFT", 16, y - 11)
 		text:SetText(label)
-		local val = f:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-		val:SetPoint("TOPRIGHT", col, "TOPLEFT", 340 - 52, y - 4)
-		local m = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-		m:SetSize(22, 20) m:SetText("<") m:SetPoint("RIGHT", val, "LEFT", -6, 0)
-		local p = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
-		p:SetSize(22, 20) p:SetText(">") p:SetPoint("TOPRIGHT", col, "TOPLEFT", 340 - 16, y)
-		local function Refresh() val:SetText(value()) end
-		m:SetScript("OnClick", function() minus() ApplySettings() Refresh() end)
-		p:SetScript("OnClick", function() plus() ApplySettings() Refresh() end)
+		local entry = { col = col == cols[2] and 2 or 1 }
+		local function Refresh() end
+		if kind == "button" then   -- value(): the button's text; plus(): what it does
+			local b = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+			b:SetSize(COLW - 16 - 206, 24)
+			b:SetPoint("LEFT", col, "TOPLEFT", 206, y - 11)
+			function Refresh() b:SetText(value()) b:SetEnabled(not minus or minus()) end
+			b:SetScript("OnClick", function() plus() end)
+			entry.minus, entry.plus, entry.press = b, b, b
+		elseif kind == "check" then
+			local c = CreateFrame("CheckButton", nil, f)
+			c:SetSize(26, 26)
+			c:SetPoint("LEFT", col, "TOPLEFT", 214, y - 11)
+			if HasAtlas("checkbox-minimal") then
+				c:SetNormalAtlas("checkbox-minimal")
+				c:SetCheckedTexture(c:CreateTexture())
+				c:GetCheckedTexture():SetAtlas("checkmark-minimal")
+				c:GetCheckedTexture():SetAllPoints()
+				c:SetHighlightAtlas("checkbox-minimal", "ADD")
+			else
+				c:SetNormalTexture("Interface\\Buttons\\UI-CheckBox-Up")
+				c:SetCheckedTexture("Interface\\Buttons\\UI-CheckBox-Check")
+				c:SetHighlightTexture("Interface\\Buttons\\UI-CheckBox-Highlight", "ADD")
+			end
+			function Refresh() c:SetChecked(value() and true or false) end
+			c:SetScript("OnClick", function() plus() ApplySettings() Refresh() end)
+			entry.minus, entry.plus = c, c
+		else
+			local m, p = Arrow("back"), Arrow("next")
+			m:SetPoint("LEFT", col, "TOPLEFT", 206, y - 11)
+			p:SetPoint("RIGHT", col, "TOPLEFT", COLW - 16, y - 11)
+			local shown
+			if kind == "choice" then
+				local fld = Field()
+				fld:SetPoint("LEFT", m, "RIGHT", 6, 0)
+				fld:SetPoint("RIGHT", p, "LEFT", -6, 0)
+				entry.field = fld
+				shown = fld.text
+			else
+				shown = f:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+				shown:SetPoint("LEFT", m, "RIGHT", 4, 0)
+				shown:SetPoint("RIGHT", p, "LEFT", -4, 0)
+			end
+			function Refresh() shown:SetText(value()) end
+			m:SetScript("OnClick", function() minus() ApplySettings() Refresh() end)
+			p:SetScript("OnClick", function() plus() ApplySettings() Refresh() end)
+			entry.minus, entry.plus = m, p
+		end
 		local hl = f:CreateTexture(nil, "BACKGROUND", nil, 1)
 		hl:SetColorTexture(1, 0.82, 0, 0.18)
-		hl:SetPoint("TOPLEFT", col, "TOPLEFT", 8, y + 3)
-		hl:SetPoint("TOPRIGHT", col, "TOPLEFT", 340 - 8, y + 3)
+		hl:SetPoint("TOPLEFT", col, "TOPLEFT", 8, y + 2)
+		hl:SetPoint("TOPRIGHT", col, "TOPLEFT", COLW - 8, y + 2)
 		hl:SetHeight(26)
 		hl:Hide()
-		local entry = { refresh = Refresh, minus = m, plus = p, hl = hl, col = col == cols[2] and 2 or 1, val = val }
+		entry.refresh, entry.hl = Refresh, hl
 		rows[#rows + 1] = entry
-		y = y - 26
+		y = y - 28
 		return entry
 	end
 	local function Toggle(label, key)
-		local function flip() CameraCompassDB[key] = not Opt(key) end
-		Row(label, function() return Opt(key) and "|cff40ff40On|r" or "|cffff5050Off|r" end, flip, flip)
+		local function flip() P[key] = not Opt(key) end
+		Row(label, function() return Opt(key) end, flip, flip, "check")
 	end
 	local function Number(label, key, lo, hi, step, fmt)
 		Row(label, function() return (fmt or "%d%%"):format(Opt(key)) end,
-			function() CameraCompassDB[key] = Clamp(Opt(key) - step, lo, hi) end,
-			function() CameraCompassDB[key] = Clamp(Opt(key) + step, lo, hi) end)
+			function() P[key] = Clamp(Opt(key) - step, lo, hi) end,
+			function() P[key] = Clamp(Opt(key) + step, lo, hi) end, "number")
 	end
 	local function Choice(label, key, list)   -- list: { value, name }
 		local function Index()
@@ -875,14 +1225,12 @@ local function MakeOptions()
 			return 1
 		end
 		local entry = Row(label, function() return list[Index()][2] end,
-			function() CameraCompassDB[key] = list[(Index() - 2) % #list + 1][1] end,
-			function() CameraCompassDB[key] = list[Index() % #list + 1][1] end)
+			function() P[key] = list[(Index() - 2) % #list + 1][1] end,
+			function() P[key] = list[Index() % #list + 1][1] end, "choice")
 		entry.list, entry.key, entry.index = list, key, Index
 		entry.press = function() OpenDrop(entry) end
-		local hit = CreateFrame("Button", nil, f)
-		hit:SetPoint("TOPLEFT", entry.minus, "TOPRIGHT", 2, 0)
-		hit:SetPoint("BOTTOMRIGHT", entry.plus, "BOTTOMLEFT", -2, 0)
-		hit:SetScript("OnClick", entry.press)
+		entry.field.press = entry.press
+		if entry.field:GetObjectType() ~= "DropdownButton" then entry.field:SetScript("OnClick", entry.press) end
 	end
 	Column(1)
 	Header("Compass bar")
@@ -894,16 +1242,21 @@ local function MakeOptions()
 	-- moving it with the controller: 10 pixels a press
 	local function Nudge(dx, dy)
 		local point, _, relPoint, x, y = bar:GetPoint()
-		CameraCompassDB.pos = { point, relPoint, math.floor(x + dx + 0.5), math.floor(y + dy + 0.5) }
+		P.pos = { point, relPoint, math.floor(x + dx + 0.5), math.floor(y + dy + 0.5) }
 		Restore()
 	end
 	local function Pos(i) local _, _, _, x, y = bar:GetPoint() return ("%d"):format(i == 1 and x or y) end
 	Row("Move bar left / right", function() return Pos(1) end, function() Nudge(-10, 0) end, function() Nudge(10, 0) end)
 	Row("Move bar down / up", function() return Pos(2) end, function() Nudge(0, -10) end, function() Nudge(0, 10) end)
 	Toggle("Lock bar (no mouse drag)", "barLocked")
-	Header("Quest icons")
+	Header("Quest icons and party")
 	Toggle("Show quest icons", "showQuests")
 	Number("Quests shown (nearest)", "questCount", 1, 10, 1, "%d")
+	Number("Quest icon size", "questSize", 50, 200, 10)
+	Toggle("Party members", "showParty")
+	Number("Party dot size", "partySize", 50, 200, 10)
+	Toggle("Name or objective in the middle", "showQuestName")
+	Choice("Objective position", "questNamePos", { { "top", "Above" }, { "bottom", "Below" } })
 	Column(2)
 	Header("Minimap cone")
 	Toggle("Minimap cone", "showCone")
@@ -920,12 +1273,63 @@ local function MakeOptions()
 	Header("Minimap button")
 	Toggle("Minimap button", "showButton")
 
+	-- profiles: all characters share "Default" unless one picks another
+	Header("Profile")
+	local function RefreshAll() for _, r in ipairs(rows) do r.refresh() end end
+	local function Use(name)
+		local db = CameraCompassDB
+		local key = CharKey()
+		if key then db.chars[key] = (name ~= "Default") and name or nil end
+		P = db.profiles[name] or db.profiles.Default
+		Restore()
+		ApplySettings()
+		RefreshAll()
+	end
+	local function Names()
+		local list = { { "Default", "Default" } }
+		local others = {}
+		for n in pairs(CameraCompassDB.profiles) do if n ~= "Default" then others[#others + 1] = n end end
+		table.sort(others)
+		for _, n in ipairs(others) do list[#list + 1] = { n, n } end
+		return list
+	end
+	local profRow = Row("Profile (this character)", function() return ProfileName() end,
+		function() local l = Names() for i, c in ipairs(l) do if c[1] == ProfileName() then Use(l[(i - 2) % #l + 1][1]) return end end end,
+		function() local l = Names() for i, c in ipairs(l) do if c[1] == ProfileName() then Use(l[i % #l + 1][1]) return end end end,
+		"choice")
+	profRow.list, profRow.onPick = Names(), Use
+	profRow.index = function() for i, c in ipairs(profRow.list) do if c[1] == ProfileName() then return i end end return 1 end
+	profRow.press = function() profRow.list = Names() OpenDrop(profRow) end
+	profRow.field.press = profRow.press
+	if profRow.field:GetObjectType() ~= "DropdownButton" then profRow.field:SetScript("OnClick", profRow.press) end
+	-- a new profile: a copy of this one, named after the character
+	Row("New profile", function() return "Copy to a new profile" end, nil, function()
+		local base = UnitName("player")
+		base = (type(base) == "string" and not Secret(base)) and base or "Profile"
+		local name, n = base, 2
+		while CameraCompassDB.profiles[name] do name, n = base .. " " .. n, n + 1 end
+		local copy = {}
+		for k, v in pairs(P) do copy[k] = type(v) == "table" and { unpack(v) } or v end
+		CameraCompassDB.profiles[name] = copy
+		Use(name)
+		print(("|cffffd100CameraCompass|r: new profile \"%s\" (a copy), used by this character."):format(name))
+	end, "button")
+	Row("Delete profile", function() return ProfileName() == "Default" and "Default stays" or ("Delete " .. ProfileName()) end,
+		function() return ProfileName() ~= "Default" end, function()
+		local name = ProfileName()
+		if name == "Default" then return end
+		CameraCompassDB.profiles[name] = nil
+		for k, v in pairs(CameraCompassDB.chars) do if v == name then CameraCompassDB.chars[k] = nil end end
+		Use("Default")
+		print(("|cffffd100CameraCompass|r: profile \"%s\" deleted; its characters use Default."):format(name))
+	end, "button")
+
 	local reset = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
 	reset:SetSize(120, 22)
 	reset:SetPoint("BOTTOM", 0, 12)
 	reset:SetText("Defaults")
 	reset:SetScript("OnClick", function()
-		for k, v in pairs(DEFAULTS) do CameraCompassDB[k] = v end
+		for k, v in pairs(DEFAULTS) do P[k] = v end
 		ApplySettings()
 		for _, r in ipairs(rows) do r.refresh() end
 	end)
@@ -1115,7 +1519,7 @@ local function MakeMapButton()
 			local mx, my = GetCursorPosition()
 			local s = map:GetEffectiveScale()
 			local cx, cy = map:GetCenter()
-			CameraCompassDB.buttonAngle = math.deg(math.atan2(my / s - cy, mx / s - cx))
+			P.buttonAngle = math.deg(math.atan2(my / s - cy, mx / s - cx))
 			PlaceMapButton()
 		end)
 	end)
@@ -1177,10 +1581,12 @@ driver:SetScript("OnUpdate", function(_, elapsed)
 	questT = questT + elapsed
 	if questT >= 0.25 then
 		questT = 0
-		if Opt("showQuests") and bar:IsShown() then ScanQuests(Opt("questCount")) else wipe(targets) end
+		if (Opt("showQuests") or Opt("showParty")) and bar:IsShown() then
+			ScanQuests(Opt("questCount"), Opt("showQuests"), Opt("showParty"))
+		else wipe(targets) end
 		LayoutMarks()
 	end
-	if #targets > 0 then DrawMarks(shownHeading) end
+	if #targets > 0 then DrawMarks(shownHeading) elseif questName then questName:Hide() end
 	if cpu then
 		cpu.ms = cpu.ms + (debugprofilestop() - t0)
 		cpu.frames = cpu.frames + 1
@@ -1196,14 +1602,20 @@ local f = CreateFrame("Frame")
 f:RegisterEvent("ADDON_LOADED")
 f:SetScript("OnEvent", function(_, _, name)
 	if name == ADDON then
-		CameraCompassDB = CameraCompassDB or {}
-		for k, v in pairs(DEFAULTS) do if CameraCompassDB[k] == nil then CameraCompassDB[k] = v end end
+		LoadProfiles()
 		Restore()
 		MakeCone()
 		MakeMapButton()
 		ApplySettings()
 		RegisterOptionsButton()
 	end
+end)
+local login = CreateFrame("Frame")
+login:RegisterEvent("PLAYER_LOGIN")
+login:SetScript("OnEvent", function()
+	local before = P
+	LoadProfiles()
+	if P ~= before then Restore() ApplySettings() end
 end)
 local saver = CreateFrame("Frame")
 saver:RegisterEvent("PLAYER_LOGOUT")
@@ -1218,8 +1630,7 @@ SLASH_CAMERACOMPASS1 = "/compass"
 SlashCmdList.CAMERACOMPASS = function(msg)
 	msg = (msg or ""):lower()
 	if msg == "reset" then
-		CameraCompassDB = CameraCompassDB or {}
-		CameraCompassDB.pos = nil
+		P.pos = nil
 		Restore()
 		print("|cffffd100CameraCompass|r: position reset.")
 	elseif msg == "info" then
@@ -1239,6 +1650,8 @@ SlashCmdList.CAMERACOMPASS = function(msg)
 			print(("|cffffd100CameraCompass|r: %.3f ms per frame (%d frames, %.0f fps), %.2f%% of the frame time."):format(
 				c.ms / c.frames, c.frames, c.frames / c.seconds, c.ms / (c.seconds * 1000) * 100))
 		end)
+	elseif msg == "party" then
+		PartyDebug()
 	elseif msg == "log" then
 		-- (the log is saved by /reload as it is: no stop needed; typing it again keeps the same log)
 		if driftLog then
@@ -1249,9 +1662,9 @@ SlashCmdList.CAMERACOMPASS = function(msg)
 			print("|cffffd100CameraCompass|r: logging. Play until it drifts, run straight ahead a moment, then type /reload.")
 		end
 	elseif msg == "hide" then
-		CameraCompassDB.showBar = false ApplySettings()
+		P.showBar = false ApplySettings()
 	elseif msg == "show" then
-		CameraCompassDB.showBar = true ApplySettings()
+		P.showBar = true ApplySettings()
 	elseif msg == "" or msg == "options" or msg == "config" or msg == "settings" then
 		ToggleOptions()
 	else
