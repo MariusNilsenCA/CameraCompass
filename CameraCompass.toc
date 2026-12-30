@@ -2,7 +2,7 @@
 ## Title: CameraCompass
 ## Notes: A compass bar and a minimap cone that follow your camera, not your character. Made for controllers.
 ## Author: MariusNilsenCA
-## Version: 1.3.1
+## Version: 1.3.2
 ## SavedVariables: CameraCompassDB
 
 CameraCompass.lua

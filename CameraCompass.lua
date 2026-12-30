@@ -189,6 +189,9 @@ local ICONS = {
 	monster = { file = "Interface\\Cursor\\Attack" },   -- kill: the game's attack sword
 	item    = { atlas = "Banker", file = "Interface\\Minimap\\Tracking\\Banker" },   -- loot / drop: the minimap's bag (no cursor tip)
 	object  = { atlas = "questlog-icon-setting", file = "Interface\\Minimap\\Tracking\\Repair" },   -- use / click something: gear
+	-- (the minimap's tombstone and the world map's pin)
+	corpse  = { file = "Interface\\Minimap\\POIIcons", coords = { 0.56640625, 0.6328125, 0.001953125, 0.03515625 } },
+	pin     = { atlas = "Waypoint-MapPin-Tracked", file = "Interface\\Minimap\\Ping\\ping5" },
 }
 local NEAR, FAR = 40, 1000          -- yards: full size and strength at NEAR, smallest and faintest at FAR
 local BIG, SMALL = 22, 11           -- icon size in pixels (far away: half size)
@@ -226,7 +229,8 @@ local function SetIcon(tex, kind, class)
 		tex:SetAtlas(icon.atlas)
 		return
 	end
-	tex:SetTexCoord(0, 1, 0, 1)
+	local c = icon.coords
+	if c then tex:SetTexCoord(c[1], c[2], c[3], c[4]) else tex:SetTexCoord(0, 1, 0, 1) end
 	if tex:SetTexture(icon.file) == false then
 		if C_Texture and C_Texture.GetAtlasInfo and C_Texture.GetAtlasInfo("QuestNormal") then tex:SetAtlas("QuestNormal")
 		else tex:SetTexture(ICONS.other.file) end
@@ -244,6 +248,8 @@ local function MaskIcon(mask, kind)
 	local icon = ICONS[kind] or ICONS.other
 	if icon.atlas and HasAtlas(icon.atlas) then mask:SetAtlas(icon.atlas) return end
 	mask:SetTexture(icon.file, "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+	local c = icon.coords or { 0, 1, 0, 1 }
+	if mask.SetTexCoord then pcall(mask.SetTexCoord, mask, c[1], c[2], c[3], c[4]) end
 end
 
 local function Mark(i)
@@ -368,8 +374,51 @@ local function PartyDebug()
 	end
 end
 
-local function ScanQuests(count, quests, party)
+-- each icon glides to its new direction (the game gives new places only a few times a second)
+local smooth = {}   -- key -> { deg, t }
+local lastMarkT
+-- your corpse (while dead) and the world map's pin: same continent only
+local function CorpseMap(mapID)
+	if not (C_DeathInfo and C_DeathInfo.GetCorpseMapPosition) then return end
+	if not (UnitIsDeadOrGhost and UnitIsDeadOrGhost("player")) then return end
+	local id, guard = mapID, 0
+	while id and id > 0 and guard < 6 do
+		local ok, pos = pcall(C_DeathInfo.GetCorpseMapPosition, id)
+		if ok and pos then
+			local x, y = XY(pos)
+			if type(x) == "number" and not Secret(x) and not Secret(y) and (x ~= 0 or y ~= 0) then return id, x, y end
+		end
+		local info = C_Map.GetMapInfo(id)
+		id = info and info.parentMapID
+		guard = guard + 1
+	end
+end
+local function PinMap()
+	if not (C_Map.HasUserWaypoint and C_Map.GetUserWaypoint) then return end
+	local ok, has = pcall(C_Map.HasUserWaypoint)
+	if not ok or has ~= true then return end
+	local point = C_Map.GetUserWaypoint()
+	if not (point and point.uiMapID and point.position) then return end
+	local x, y = XY(point.position)
+	if type(x) ~= "number" or Secret(x) or Secret(y) then return end
+	return point.uiMapID, x, y
+end
+local function AddPlace(kind, name, id, x, y, pn, pw, myCont)
+	if not id then return end
+	local n, w, cont = WorldPos(id, x, y)
+	if not n or (cont and myCont and cont ~= myCont) then return end
+	local dn, de = n - pn, -(w - pw)
+	targets[#targets + 1] = {
+		deg = math.deg(math.atan2(de, dn)) % 360,
+		dist = math.sqrt(dn * dn + de * de),
+		kinds = { kind }, name = name, key = kind,
+	}
+end
+
+local function ScanQuests(count, quests, party, corpse, pin)
 	wipe(targets)
+	local now = GetTime()
+	for k, v in pairs(smooth) do if now - v.t > 5 then smooth[k] = nil end end
 	if not (C_Map and C_Map.GetBestMapForUnit and C_QuestLog and C_QuestLog.GetQuestsOnMap) then return end
 	local mapID = C_Map.GetBestMapForUnit("player")
 	if not mapID or Secret(mapID) then return end
@@ -389,7 +438,7 @@ local function ScanQuests(count, quests, party)
 				targets[#targets + 1] = {
 					deg = math.deg(math.atan2(de, dn)) % 360,   -- compass degrees (90 = east)
 					dist = math.sqrt(dn * dn + de * de),
-					questID = q.questID,
+					questID = q.questID, key = "q" .. q.questID,
 				}
 			end
 		end
@@ -422,14 +471,23 @@ local function ScanQuests(count, quests, party)
 						targets[#targets + 1] = {
 							deg = math.deg(math.atan2(de, dn)) % 360,
 							dist = math.sqrt(dn * dn + de * de),
-							kinds = { "party" }, class = class, name = name or "?",
+							kinds = { "party" }, class = class, name = name or "?", key = unit,
 						}
 					end
 				end
 			end
 		end
-		table.sort(targets, function(a, b) return a.dist < b.dist end)
 	end
+	-- (the map, x and y first: a call in the middle of the list gives only its first answer)
+	if corpse then
+		local id, x, y = CorpseMap(mapID)
+		AddPlace("corpse", "Corpse", id, x, y, pn, pw, myCont)
+	end
+	if pin then
+		local id, x, y = PinMap()
+		AddPlace("pin", "Map pin", id, x, y, pn, pw, myCont)
+	end
+	table.sort(targets, function(a, b) return a.dist < b.dist end)
 end
 
 local function LayoutMarks()   -- sizes and pictures (after each scan)
@@ -501,9 +559,25 @@ end
 local function DrawMarks(heading)   -- each frame: the icons to their place on the bar
 	local half = bar:GetWidth() / 2
 	local picked
+	local now = GetTime()
+	local dt = math.min(0.25, now - (lastMarkT or now))
+	lastMarkT = now
 	for i, t in ipairs(targets) do
 		local m = marks[i]
-		local off = ((t.deg - heading + 540) % 360 - 180) * PX
+		local deg = t.deg
+		if t.key then
+			local sm = smooth[t.key]
+			if not sm or now - sm.t > 1 then
+				sm = { deg = t.deg }
+				smooth[t.key] = sm
+			else
+				local d = (t.deg - sm.deg + 540) % 360 - 180
+				sm.deg = (sm.deg + d * math.min(1, dt * 6)) % 360
+			end
+			sm.t = now
+			deg = sm.deg
+		end
+		local off = ((deg - heading + 540) % 360 - 180) * PX
 		if math.abs(off) > half then
 			m:Hide()
 		else
@@ -859,6 +933,8 @@ local DEFAULTS = {
 	showQuests = true,   -- quest icons on the bar
 	questCount = 5,
 	showParty = true,    -- party and raid members on the bar
+	showCorpse = true,   -- your corpse while you are dead
+	showPin = true,      -- the world map's pin
 	questSize = 100,     -- percent
 	partySize = 100,     -- percent
 	showQuestName = true,   -- the name of the quest in the middle of the bar
@@ -897,10 +973,16 @@ end
 -- the settings put on the cone and the bar (when one changes, and every 2 seconds)
 local mapButton, PlaceMapButton   -- (made further down)
 local rotateCVar, rotateT = false, 0
+-- inside dungeons, raids and battlegrounds the bar and cone are hidden (the game gives no positions there)
+local function InInstance()
+	local inside, kind = IsInInstance()
+	return inside and kind ~= "none"
+end
 local function ApplySettings()
 	rotateT = GetTime()
 	rotateCVar = GetCVar and GetCVar("rotateMinimap") == "1"
-	bar:SetShown(Opt("showBar"))
+	local away = InInstance()
+	bar:SetShown(Opt("showBar") and not away)
 	if not InCombatLockdown() then bar:EnableMouse(not Opt("barLocked")) end
 	-- the bar's size: longer shows more degrees (the marks keep their spacing)
 	local w = WIDTH * (tonumber(Opt("barLength")) or 100) / 100
@@ -913,8 +995,8 @@ local function ApplySettings()
 		lastDrawn = nil
 	end
 	if mapButton then mapButton:SetShown(Opt("showButton")) PlaceMapButton() end
-	under:SetShown(Opt("showBar"))
-	numFrame:SetShown(Opt("showBar") and Opt("showDegrees"))
+	under:SetShown(Opt("showBar") and not away)
+	numFrame:SetShown(Opt("showBar") and Opt("showDegrees") and not away)
 	local where = Opt("degreesPos")
 	nameSet.show, nameSet.pos = Opt("showQuestName"), Opt("questNamePos")
 	markSet.quest = (tonumber(Opt("questSize")) or 100) / 100
@@ -925,7 +1007,7 @@ local function ApplySettings()
 	elseif where == "bottom" then readout:SetPoint("TOP", numFrame, "BOTTOM", 0, -2)
 	else readout:SetPoint("CENTER", numFrame, "CENTER", 0, 0) end
 	if not cone then return end
-	cone.holder:SetShown(Opt("showCone"))
+	cone.holder:SetShown(Opt("showCone") and not away)
 	local r, g, b = 1, 0.95, 0.7
 	for _, c in ipairs(COLORS) do if c[1] == Opt("coneColor") then r, g, b = c[3], c[4], c[5] end end
 	cone.lines:SetVertexColor(r, g, b, Opt("coneLines") / 100)
@@ -1254,6 +1336,8 @@ local function MakeOptions()
 	Number("Quests shown (nearest)", "questCount", 1, 10, 1, "%d")
 	Number("Quest icon size", "questSize", 50, 200, 10)
 	Toggle("Party members", "showParty")
+	Toggle("Your corpse", "showCorpse")
+	Toggle("Map pin", "showPin")
 	Number("Party dot size", "partySize", 50, 200, 10)
 	Toggle("Name or objective in the middle", "showQuestName")
 	Choice("Objective position", "questNamePos", { { "top", "Above" }, { "bottom", "Below" } })
@@ -1581,8 +1665,8 @@ driver:SetScript("OnUpdate", function(_, elapsed)
 	questT = questT + elapsed
 	if questT >= 0.25 then
 		questT = 0
-		if (Opt("showQuests") or Opt("showParty")) and bar:IsShown() then
-			ScanQuests(Opt("questCount"), Opt("showQuests"), Opt("showParty"))
+		if (Opt("showQuests") or Opt("showParty") or Opt("showCorpse") or Opt("showPin")) and bar:IsShown() then
+			ScanQuests(Opt("questCount"), Opt("showQuests"), Opt("showParty"), Opt("showCorpse"), Opt("showPin"))
 		else wipe(targets) end
 		LayoutMarks()
 	end
@@ -1617,6 +1701,10 @@ login:SetScript("OnEvent", function()
 	LoadProfiles()
 	if P ~= before then Restore() ApplySettings() end
 end)
+local zoner = CreateFrame("Frame")
+zoner:RegisterEvent("PLAYER_ENTERING_WORLD")
+zoner:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+zoner:SetScript("OnEvent", function() if P then ApplySettings() end end)
 local saver = CreateFrame("Frame")
 saver:RegisterEvent("PLAYER_LOGOUT")
 saver:SetScript("OnEvent", function()
