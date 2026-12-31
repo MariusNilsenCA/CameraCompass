@@ -735,6 +735,10 @@ Step = function(dt)
 	local moving
 	if speed == nil or Secret(speed) then moving = left and (left.len or 0) > 0.2 or false
 	else moving = speed > 0 end
+	-- on a flight path the camera keeps its direction while the flight turns (the user checked):
+	-- only the right stick turns it; nothing else is used
+	local onTaxi = UnitOnTaxi and UnitOnTaxi("player")
+	if onTaxi then moving = false end
 	local known
 	-- the controller counts only while its sticks are used (a plugged-in pad reports sticks at rest)
 	local now = GetTime()
@@ -807,13 +811,13 @@ Step = function(dt)
 		end
 	elseif autoRun then
 		follow = true
-	elseif not left and lastMouse and now - lastMouse < 1 and IsMouselooking and IsMouselooking() then
+	elseif not onTaxi and not left and lastMouse and now - lastMouse < 1 and IsMouselooking and IsMouselooking() then
 		-- (only while the mouse really moves: the game reports mouse look all the time with a
 		-- controller, also after auto-walk with keys)
 		known = facing   -- mouse look (with a controller the game reports mouse look all the time: not used)
 	elseif moving and not left then
 		follow = fullSpeed   -- keyboard (not backing up or walking)
-	elseif turnWithCam then
+	elseif turnWithCam and not onTaxi then
 		known = facing
 	end
 
@@ -822,7 +826,10 @@ Step = function(dt)
 	if bumperHeld or StickNotCamera() then rx = 0 end
 	local mode, err = "idle", nil
 	if known and camYaw then err = math.deg(Wrap(known - camYaw)) end
-	if tank and camYaw then
+	if onTaxi and camYaw then
+		mode = "taxi"
+		if rx ~= 0 then camYaw = Wrap(camYaw + turnRate * rx * dt) end
+	elseif tank and camYaw then
 		mode = "tank"
 		if lastFacing then camYaw = Wrap(camYaw + Wrap(facing - lastFacing)) end
 		if rx ~= 0 then camYaw = Wrap(camYaw + turnRate * rx * dt) end
@@ -973,8 +980,10 @@ end
 -- the settings put on the cone and the bar (when one changes, and every 2 seconds)
 local mapButton, PlaceMapButton   -- (made further down)
 local rotateCVar, rotateT = false, 0
--- inside dungeons, raids and battlegrounds the bar and cone are hidden (the game gives no positions there)
+-- inside dungeons, raids and battlegrounds the bar and cone are hidden (the game gives no positions there),
+-- and on flight paths (the camera's turns there cannot be followed)
 local function InInstance()
+	if UnitOnTaxi and UnitOnTaxi("player") then return true end
 	local inside, kind = IsInInstance()
 	return inside and kind ~= "none"
 end
@@ -1704,6 +1713,8 @@ end)
 local zoner = CreateFrame("Frame")
 zoner:RegisterEvent("PLAYER_ENTERING_WORLD")
 zoner:RegisterEvent("ZONE_CHANGED_NEW_AREA")
+zoner:RegisterEvent("PLAYER_CONTROL_LOST")     -- (a flight starts)
+zoner:RegisterEvent("PLAYER_CONTROL_GAINED")   -- (a flight ends)
 zoner:SetScript("OnEvent", function() if P then ApplySettings() end end)
 local saver = CreateFrame("Frame")
 saver:RegisterEvent("PLAYER_LOGOUT")
