@@ -1,8 +1,9 @@
 ## Interface: 16001
 ## Title: CameraCompass
+## IconTexture: Interface\AddOns\CameraCompass\Textures\Icon
 ## Notes: A compass bar and a minimap cone that follow your camera, not your character. Made for controllers.
 ## Author: MariusNilsenCA
-## Version: 1.3.3
+## Version: v1.4.0
 ## SavedVariables: CameraCompassDB
 
 CameraCompass.lua

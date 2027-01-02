@@ -723,10 +723,23 @@ local lastMouse   -- when the mouse last moved
 local padMode = false   -- the controller was used last (then mouse look, which it reports all the time, is not used)
 local steadyFor = 0
 
+-- without the Gamepad UI (mouse and keyboard): a normal compass, the character's direction
+local function GamepadUI()
+	local util = _G.InputUtil
+	if not (util and util.IsGamepadUIEnabled) then return false end
+	local ok, on = pcall(util.IsGamepadUIEnabled)
+	return ok and on == true
+end
+
 local Step
 Step = function(dt)
 	local facing = Facing()
 	if not facing then return end
+	if not GamepadUI() then
+		camYaw, lastFacing = facing, facing
+		steadyFor, lastStick, idleRun = 0, nil, 0
+		return
+	end
 	ReadCVars()
 	local left, right = Sticks()
 	local rawLeft = left and left.len or -1
